@@ -131,7 +131,7 @@ def test_hybrid_compress_without_incoherence_does_not_require_key() -> None:
     _assert_close(result=matrix.decompress(), reference=weights)
 
 
-def test_hybrid_restores_component_axes_of_stored_input_signs() -> None:
+def test_hybrid_roundtrip_shares_input_and_output_signs_across_components() -> None:
     weights = jax.device_put(
         jnp.stack([_weights(), _weights() + 1]),
         make_test_sharding_config().resolve_sharding((None, None, None)),
@@ -145,14 +145,14 @@ def test_hybrid_restores_component_axes_of_stored_input_signs() -> None:
     )
     exported = original.export()
     assert exported.arrays["incoherence_signs.input_signs"].shape == (64,)
-    assert exported.arrays["incoherence_signs.output_signs"].shape == (2, 32)
+    assert exported.arrays["incoherence_signs.output_signs"].shape == (32,)
 
     restored = template.load_exported(exported)
 
     assert isinstance(restored, HybridMatrix)
     assert isinstance(restored.incoherence_signs, HadamardProcessor)
     assert restored.incoherence_signs.input_signs is not None
-    assert restored.incoherence_signs.input_signs.shape == (2, 64)
+    assert restored.incoherence_signs.input_signs.shape == (64,)
     _assert_close(result=restored.decompress(), reference=original.decompress())
 
 

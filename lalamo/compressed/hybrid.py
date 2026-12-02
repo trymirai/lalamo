@@ -101,8 +101,7 @@ class HybridSpec(WeightMatrixSpec):
             is_sharded=is_sharded,
             quantized=quantized,
             adapter=adapter,
-            # Expert modules slice and vmap every array along their component axes.
-            incoherence_signs=None if processor is None else processor.with_components(weights.shape[:-2]),
+            incoherence_signs=processor,
         )
 
 

@@ -24,7 +24,7 @@ standard = [
   "mlx-community/gemma-3-27b-it-4bit",
   "HuggingFaceTB/SmolLM2-1.7B-Instruct",
   "HuggingFaceTB/SmolLM3-3B",
-  "mistralai/Devstral-Small-2505",
+  "thinkingmachines/Inkling-2-Mini",
   "openai/gpt-oss-20b",
   "Nanbeige/Nanbeige4.1-3B",
   "Nanbeige/Nanbeige4.3-33B",
@@ -47,8 +47,8 @@ standard = [
   "microsoft/Phi-4-mini-instruct",
 ]
 extra = [
+  "mistralai/Devstral-Small-2505",
   "Qwen/Qwen3.8-Flash-Next",
-  "thinkingmachines/Inkling-2-Mini",
   "ibm-granite/granite-3.3-8b-instruct",
   "ibm-granite/granite-3.1-2b-instruct",
   "ibm-granite/granite-3.1-8b-instruct",

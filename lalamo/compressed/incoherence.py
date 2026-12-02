@@ -1,5 +1,5 @@
 from abc import abstractmethod
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import Generic, Literal, Self, TypeVar
 
@@ -9,11 +9,10 @@ import jax.numpy as jnp
 from jax.lax import DotAlgorithmPreset
 from jaxtyping import Array, Float, Int, Key
 
-from lalamo.exportable import Exportable, ExportResults
+from lalamo.exportable import Exportable
 from lalamo.kernels.hadamard import hadamard_transform
 from lalamo.module import field
 from lalamo.preconditioner import Preconditioner
-from lalamo.utils.parameter_path import ParameterPath
 from lalamo.utils.registry_abc import RegistryABC
 from lalamo.utils.sharding import ShardingConfig, sharding_of
 
@@ -82,9 +81,6 @@ class IncoherenceProcessor(eqx.Module, Generic[SpecT_co]):  # noqa: UP046
     @abstractmethod
     def unprocess_embedding(self, rows: Float[Array, "*batch channels"]) -> Float[Array, "*batch channels"]: ...
 
-    @abstractmethod
-    def with_components(self, components: tuple[int, ...]) -> Self: ...
-
     def unprocess_weights(
         self, weights: Float[Array, "*components out_channels in_channels"], sharding_config: ShardingConfig
     ) -> Float[Array, "*components out_channels in_channels"]:
@@ -138,36 +134,8 @@ class HadamardSpec(IncoherenceProcessorSpec):
 
 
 class HadamardProcessor(Exportable, IncoherenceProcessor[HadamardSpec]):
-    input_signs: Int[Array, "*components in_channels"] | None = field(trainable=False)
-    output_signs: Int[Array, "*components out_channels"] | None = field(trainable=False)
-
-    def export(self) -> ExportResults:
-        arrays, metadata = super().export()
-        if self.input_signs is None:
-            return ExportResults(arrays, metadata)
-        first_row = self.input_signs.reshape(-1, self.input_signs.shape[-1])[0]
-        return ExportResults({**arrays, "input_signs": first_row}, metadata)
-
-    def load_exported(
-        self,
-        exported_data: ExportResults,
-        *,
-        prefix: ParameterPath | None = None,
-    ) -> Self:
-        if self.input_signs is None:
-            return super().load_exported(exported_data, prefix=prefix)
-        if prefix is None:
-            prefix = ParameterPath()
-        input_signs_path = prefix / "input_signs"
-        stored_row = exported_data.arrays[input_signs_path]
-        # Only a single stored row fits: a row per component would gain an extra axis.
-        arrays: dict[str, Array] = {
-            input_signs_path: jnp.broadcast_to(stored_row, (*self.input_signs.shape[:-1], *stored_row.shape)),
-        }
-        if self.output_signs is not None:
-            output_signs_path = prefix / "output_signs"
-            arrays[output_signs_path] = exported_data.arrays[output_signs_path]
-        return super().load_exported(ExportResults(arrays, exported_data.metadata), prefix=prefix)
+    input_signs: Int[Array, " in_channels"] | None = field(trainable=False)
+    output_signs: Int[Array, " out_channels"] | None = field(trainable=False)
 
     @classmethod
     def of(
@@ -256,12 +224,6 @@ class HadamardProcessor(Exportable, IncoherenceProcessor[HadamardSpec]):
             raise ValueError("Hybrid embedding lookup is only supported when input RHT is disabled.")
         return self.output_transform(rows)
 
-    def with_components(self, components: tuple[int, ...]) -> Self:
-        def broadcast(signs: Array | None) -> Array | None:
-            return None if signs is None else jnp.broadcast_to(signs, (*components, signs.shape[-1]))
-
-        return replace(self, input_signs=broadcast(self.input_signs), output_signs=broadcast(self.output_signs))
-
 
 def kronecker_transform(values: Array, orthogonal_factor: Array) -> Array:
     # Multiplies the last axis by kron(H, Q) without materializing it: H is the normalized Hadamard matrix of the
@@ -339,6 +301,8 @@ class KroneckerProcessor(IncoherenceProcessor[KroneckerSpec]):
         weights: Float[Array, "*components out_channels in_channels"],
         sharding_config: ShardingConfig,  # noqa: ARG002
     ) -> Float[Array, "*components out_channels in_channels"]:
+        if weights.ndim != 2:
+            raise ValueError("Kronecker rotations are not batched")
         if self._is_input:
             return self._rotate(weights)
         return jnp.swapaxes(self._rotate(jnp.swapaxes(weights, -1, -2)), -1, -2)
@@ -378,7 +342,3 @@ class KroneckerProcessor(IncoherenceProcessor[KroneckerSpec]):
         if self._is_input:
             raise ValueError("Hybrid embedding lookup rotates the output axis")
         return self._unrotate(rows)
-
-    def with_components(self, components: tuple[int, ...]) -> Self:
-        assert not components, "Kronecker rotations are not batched"
-        return self
