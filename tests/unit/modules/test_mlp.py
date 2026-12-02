@@ -128,19 +128,23 @@ def _moe(
             (NUM_ROUTED_EXPERTS,),
             is_sharded=False,
         ),
-        up_projection=_linear(
-            _moe_array((config.mixture_size, 2 * HIDDEN_DIM, MODEL_DIM), offset=200),
-            _moe_array((config.mixture_size, 2 * HIDDEN_DIM), offset=300),
-            (HIDDEN_DIM, HIDDEN_DIM),
-            expert_weight_spec,
-            is_sharded=routed_experts_sharded,
-        ),
-        down_projection=_linear(
-            _moe_array((config.mixture_size, MODEL_DIM, HIDDEN_DIM), offset=400),
-            _moe_array((config.mixture_size, MODEL_DIM), offset=500),
-            (MODEL_DIM,),
-            expert_weight_spec,
-            is_sharded=routed_experts_sharded,
+        experts=DenseMLP(
+            config=expert_config,
+            sharding_config=make_test_sharding_config(),
+            up_projection=_linear(
+                _moe_array((config.mixture_size, 2 * HIDDEN_DIM, MODEL_DIM), offset=200),
+                _moe_array((config.mixture_size, 2 * HIDDEN_DIM), offset=300),
+                (HIDDEN_DIM, HIDDEN_DIM),
+                expert_weight_spec,
+                is_sharded=routed_experts_sharded,
+            ),
+            down_projection=_linear(
+                _moe_array((config.mixture_size, MODEL_DIM, HIDDEN_DIM), offset=400),
+                _moe_array((config.mixture_size, MODEL_DIM), offset=500),
+                (MODEL_DIM,),
+                expert_weight_spec,
+                is_sharded=routed_experts_sharded,
+            ),
         ),
         gate=(
             _linear(
@@ -182,7 +186,7 @@ def _router_logits_reference(module: MixtureOfExperts, inputs: Array) -> Array:
     return logits
 
 
-def _expert_reference(module: MixtureOfExperts, expert_idx: int, inputs: Array) -> Array:
+def _expert_reference(module: DenseMLP, expert_idx: int, inputs: Array) -> Array:
     up_weights = jnp.asarray(jax.device_get(module.up_projection.weights.decompress()))[expert_idx]
     down_weights = jnp.asarray(jax.device_get(module.down_projection.weights.decompress()))[expert_idx]
     up_result = up_weights @ inputs
@@ -190,7 +194,7 @@ def _expert_reference(module: MixtureOfExperts, expert_idx: int, inputs: Array) 
         up_biases = jnp.asarray(jax.device_get(module.up_projection.biases))
         up_result = up_result + up_biases[expert_idx]
     up_projection, gate = jnp.split(up_result, (module.hidden_dim,))
-    hidden = up_projection * module.config.expert_config.activation(gate)
+    hidden = up_projection * module.config.activation(gate)
     result = down_weights @ hidden
     if module.down_projection.biases is not None:
         down_biases = jnp.asarray(jax.device_get(module.down_projection.biases))
@@ -204,16 +208,14 @@ def _routed_moe_token_reference(module: MixtureOfExperts, inputs: Array) -> Arra
     active_weights = jax.nn.softmax(active_logits)
     result = jnp.zeros((module.model_dim,), dtype=inputs.dtype)
     for active_idx, active_weight in zip(jax.device_get(active_indices), active_weights, strict=True):
-        result = (
-            result
-            + _expert_reference(module, int(active_idx) + module.config.num_shared_experts, inputs) * active_weight
-        )
+        expert_idx = int(active_idx) + module.config.num_shared_experts
+        result = result + _expert_reference(module.experts, expert_idx, inputs) * active_weight
     shared_weight = jnp.array(1.0, dtype=inputs.dtype)
     if module.gate is not None:
         gate_weights = jnp.asarray(jax.device_get(module.gate.weights.decompress()))
         shared_weight = jax.nn.sigmoid((gate_weights @ inputs).squeeze())
     for expert_idx in range(module.config.num_shared_experts):
-        result = result + _expert_reference(module, expert_idx, inputs) * shared_weight
+        result = result + _expert_reference(module.experts, expert_idx, inputs) * shared_weight
     return result
 
 
@@ -244,7 +246,7 @@ def _differentiable_moe_reference(
     inputs: Array,
     lengths_without_padding: Array,
 ) -> Array:
-    def call_experts(experts: MixtureOfExperts) -> Array:
+    def call_experts(experts: DenseMLP) -> Array:
         up_weights = experts.up_projection.weights
         down_weights = experts.down_projection.weights
         assert isinstance(up_weights, FullPrecisionMatrix)
@@ -253,11 +255,11 @@ def _differentiable_moe_reference(
         if experts.up_projection.biases is not None:
             up_result = up_result + experts.up_projection.biases[None, None]
         up_projection, gate = jnp.split(up_result, (experts.hidden_dim,), axis=-1)
-        if experts.config.expert_config.gate_clipping is not None:
-            gate = jnp.clip(gate, *experts.config.expert_config.gate_clipping)
-        if experts.config.expert_config.up_clipping is not None:
-            up_projection = jnp.clip(up_projection, *experts.config.expert_config.up_clipping)
-        hidden = up_projection * experts.config.expert_config.activation(gate)
+        if experts.config.gate_clipping is not None:
+            gate = jnp.clip(gate, *experts.config.gate_clipping)
+        if experts.config.up_clipping is not None:
+            up_projection = jnp.clip(up_projection, *experts.config.up_clipping)
+        hidden = up_projection * experts.config.activation(gate)
         result = jnp.einsum("bteh,eoh->bteo", hidden, down_weights.decompress())
         if experts.down_projection.biases is not None:
             result = result + experts.down_projection.biases[None, None]
@@ -270,7 +272,7 @@ def _differentiable_moe_reference(
         router_logits = router_logits + module.router.biases
     active_logits, active_indices = jax.lax.top_k(router_logits, module.config.num_active_routed_experts)
     active_weights = jax.nn.softmax(active_logits)
-    expert_outputs = call_experts(module)
+    expert_outputs = call_experts(module.experts)
     routed_outputs = expert_outputs[:, :, module.config.num_shared_experts :]
     active_outputs = jnp.take_along_axis(routed_outputs, active_indices[..., None], axis=2)
     result = jnp.sum(active_outputs * active_weights[..., None], axis=2)
@@ -511,7 +513,7 @@ def test_rotated_moe_checkpoint_preserves_outputs(
     module = config.init(RandomInitializer(jnp.float32, sharding_config, key=jax.random.key(12)), 64, 32)
     spec = HybridSpec(IntSpec(bits=8, group_size=32), adapter_spec, HadamardSpec(32))
     module = eqx.tree_at(
-        lambda m: (m.up_projection.weights, m.down_projection.weights),
+        lambda m: (m.experts.up_projection.weights, m.experts.down_projection.weights),
         module,
         tuple(
             spec.compress(
@@ -520,7 +522,7 @@ def test_rotated_moe_checkpoint_preserves_outputs(
                 sharding_config=sharding_config,
                 is_sharded=False,
             )
-            for index, projection in enumerate((module.up_projection, module.down_projection))
+            for index, projection in enumerate((module.experts.up_projection, module.experts.down_projection))
         ),
     )
     exported = module.export()

@@ -658,8 +658,8 @@ def test_load_gpt_oss_moe_preserves_native_mxfp4_payload_and_canonical_rows() ->
 
     loaded = load_moe(module, weights, path)
 
-    up_weights = loaded.up_projection.weights
-    down_weights = loaded.down_projection.weights
+    up_weights = loaded.experts.up_projection.weights
+    down_weights = loaded.experts.down_projection.weights
     assert isinstance(up_weights, MicrofloatMatrixForInference)
     assert isinstance(down_weights, MicrofloatMatrixForInference)
     expected_up_blocks = jnp.concatenate((gate_up_blocks[:, 1::2], gate_up_blocks[:, 0::2]), axis=1)
@@ -690,13 +690,13 @@ def test_load_gpt_oss_moe_preserves_native_mxfp4_payload_and_canonical_rows() ->
     np.testing.assert_array_equal(up_weights.decompress(), expected_up_weights)
     np.testing.assert_array_equal(down_weights.decompress(), expected_down_weights)
 
-    assert loaded.up_projection.biases is not None
-    assert loaded.down_projection.biases is not None
+    assert loaded.experts.up_projection.biases is not None
+    assert loaded.experts.down_projection.biases is not None
     expected_up_bias = jnp.broadcast_to(gate_up_bias[1::2] + 1, (2, 32))
     expected_gate_bias = jnp.broadcast_to(gate_up_bias[0::2], (2, 32))
-    assert jnp.array_equal(loaded.up_projection.biases[..., :32], expected_up_bias)
-    assert jnp.array_equal(loaded.up_projection.biases[..., 32:], expected_gate_bias)
-    assert jnp.array_equal(loaded.down_projection.biases, jnp.broadcast_to(down_bias, (2, 64)))
+    assert jnp.array_equal(loaded.experts.up_projection.biases[..., :32], expected_up_bias)
+    assert jnp.array_equal(loaded.experts.up_projection.biases[..., 32:], expected_gate_bias)
+    assert jnp.array_equal(loaded.experts.down_projection.biases, jnp.broadcast_to(down_bias, (2, 64)))
 
 
 @pytest.mark.parametrize("mode", [ForwardPassMode.MULTI_TOKEN, ForwardPassMode.SINGLE_TOKEN])
@@ -731,14 +731,14 @@ def test_load_moe_combines_experts_shared_first_and_preserves_outputs(mode: Forw
     loaded = load_moe(module, weights, path)
 
     np.testing.assert_array_equal(
-        loaded.up_projection.weights.decompress(),
+        loaded.experts.up_projection.weights.decompress(),
         jnp.concatenate(
             (jnp.stack([shared_up, *routed_up]), jnp.stack([shared_gate, *routed_gate])),
             axis=1,
         ),
     )
     np.testing.assert_array_equal(
-        loaded.down_projection.weights.decompress(),
+        loaded.experts.down_projection.weights.decompress(),
         jnp.stack([shared_down, *routed_down]),
     )
     assert loaded.gate is not None

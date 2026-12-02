@@ -515,10 +515,10 @@ def load_moe(
 
         up_weights = jnp.concatenate([stack(f"{up_proj_key}.weight"), stack(f"{gate_proj_key}.weight")], axis=1)
         up_biases = None
-        if module.up_projection.has_biases:
+        if module.experts.up_projection.has_biases:
             up_biases = jnp.concatenate([stack(f"{up_proj_key}.bias"), stack(f"{gate_proj_key}.bias")], axis=1)
         down_biases = None
-        if module.down_projection.has_biases:
+        if module.experts.down_projection.has_biases:
             down_biases = stack(f"{down_proj_key}.bias")
         return up_weights, up_biases, stack(f"{down_proj_key}.weight"), down_biases
 
@@ -538,7 +538,7 @@ def load_moe(
         gate_up_scales = weights_dict[experts_path / "gate_up_proj_scales"]
         gate_up_blocks, gate_up_scales = _stack_gpt_oss_gate_up(gate_up_blocks, gate_up_scales)
         gate_up_weights = _load_mxfp4_matrix(
-            module.up_projection.weights,
+            module.experts.up_projection.weights,
             gate_up_blocks,
             gate_up_scales,
             group_size=16,
@@ -556,14 +556,14 @@ def load_moe(
         gate_up_bias = jnp.concatenate((up_bias, gate_bias), axis=-1)
 
         up_projection = _update_linear(
-            module.up_projection,
+            module.experts.up_projection,
             gate_up_weights,
             gate_up_bias,
         )
 
         down_blocks = weights_dict[experts_path / "down_proj_blocks"]
         down_weights = _load_mxfp4_matrix(
-            module.down_projection.weights,
+            module.experts.down_projection.weights,
             down_blocks,
             weights_dict[experts_path / "down_proj_scales"],
             implementation=implementation,
@@ -573,7 +573,7 @@ def load_moe(
             down_biases = jnp.broadcast_to(down_biases, (down_blocks.shape[0], down_biases.shape[0]))
 
         down_projection = _update_linear(
-            module.down_projection,
+            module.experts.down_projection,
             down_weights,
             down_biases,
         )
@@ -595,13 +595,13 @@ def load_moe(
                 (*shared_paths, *(experts_path / str(idx) for idx in range(num_routed))),
             )
         up_projection = _update_linear(
-            module.up_projection,
-            load_full_precision(module.up_projection.weights, up_weights),
+            module.experts.up_projection,
+            load_full_precision(module.experts.up_projection.weights, up_weights),
             up_biases,
         )
         down_projection = _update_linear(
-            module.down_projection,
-            load_full_precision(module.down_projection.weights, down_weights),
+            module.experts.down_projection,
+            load_full_precision(module.experts.down_projection.weights, down_weights),
             down_biases,
         )
 
@@ -621,7 +621,7 @@ def load_moe(
         expert_bias = weights_dict[path / "expert_bias"]
 
     return load_as_at(
-        lambda m: (m.router, m.up_projection, m.down_projection, m.gate, m.expert_bias),
+        lambda m: (m.router, m.experts.up_projection, m.experts.down_projection, m.gate, m.expert_bias),
         module,
         (router, up_projection, down_projection, gate, expert_bias),
     )
