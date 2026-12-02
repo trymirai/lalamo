@@ -34,21 +34,12 @@ def f32(weights_dict: Mapping[str, Array], path: ParameterPath) -> Float[Array, 
     return weights_dict[path].astype(jnp.float32)
 
 
-def pad_rows(matrix: Float[Array, "..."], rows: int) -> Float[Array, "..."]:
-    return jnp.pad(matrix, ((0, rows - matrix.shape[0]), *((0, 0),) * (matrix.ndim - 1)))
-
-
 def load_linear_matrix(module: Linear, matrix: Array) -> Linear:
     return load_as_at(lambda linear: (linear.weights,), module, (load_full_precision(module.weights, matrix),))
 
 
 def stack_parts(module: Linear, parts: tuple[Float[Array, "_ inputs"], ...]) -> Linear:
-    return load_linear_matrix(
-        module,
-        jnp.concatenate(
-            [pad_rows(part, padded_rows) for part, padded_rows in zip(parts, module.output_dims, strict=True)],
-        ),
-    )
+    return load_linear_matrix(module, jnp.concatenate(parts))
 
 
 def fold_static_conv(conv: SeparableCausalConv, hf_kernel: Float[Array, "channels 1 kernel"]) -> SeparableCausalConv:
@@ -85,14 +76,15 @@ def load_inkling_attention(
     layer_path: ParameterPath,
 ) -> Attention:
     config = attention.config
+    stacked_config = config.stacked_projection_config
     head_dim = config.head_dim
-    if attention.key_conv is None or attention.value_conv is None:
-        raise TypeError("Inkling attention expects key/value convolutions.")
+    if stacked_config is None or attention.key_conv is None or attention.value_conv is None:
+        raise TypeError("Inkling attention expects stacked projections with key/value convolutions.")
     kernel_size = attention.key_conv.kernel_size
     attention_path = layer_path / "attn"
     norm_names = (
         ("attn_norm",) * 3
-        if config.projection_layout == ProjectionLayout.STACKED_QUERY_FIRST
+        if stacked_config.layout == ProjectionLayout.STACKED_QUERY_FIRST
         else ("q_input_norm", "k_input_norm", "v_input_norm")
     )
     query_gamma, key_gamma, value_gamma = (f32(weights_dict, layer_path / name / "weight") for name in norm_names)
@@ -114,7 +106,7 @@ def load_inkling_attention(
     )
     key_rows = f32(weights_dict, attention_path / "wk_dv" / "weight") * key_gamma
     value_rows = f32(weights_dict, attention_path / "wv_dv" / "weight") * value_gamma
-    match config.projection_layout:
+    match stacked_config.layout:
         case ProjectionLayout.STACKED_QUERY_FIRST:
             projections = (stack_parts(attention.qkvg_projection, (*query_parts, key_rows, value_rows)),)
             key_conv = fold_static_conv(attention.key_conv, f32(weights_dict, attention_path / "k_sconv" / "weight"))
@@ -140,8 +132,6 @@ def load_inkling_attention(
                 attention.value_conv,
                 f32(weights_dict, attention_path / "v_sconv" / "static_w"),
             )
-        case ProjectionLayout.FUSED:
-            raise TypeError("Inkling attention uses stacked projections.")
     qkvg_projection, *key_value_projections = projections
     return load_as_at(
         lambda module: (
@@ -203,21 +193,18 @@ def load_message_gate(
 ) -> MessageGate:
     channels = gate.message_projection.input_dim
     return load_as_at(
-        lambda module: (module.scaled_query, module.message_projection, module.forget_gain_projection),
+        lambda module: (module.scaled_query, module.message_projection, module.forget_gain_weights),
         gate,
         (
             query.astype(jnp.float32) * channels**-0.5,
             load_linear_matrix(
                 gate.message_projection, f32(weights_dict, controller_path / "down_weight")[:, channels:]
             ),
-            load_linear_matrix(
-                gate.forget_gain_projection,
-                jnp.concatenate(
-                    [
-                        f32(weights_dict, controller_path / "forget_weight"),
-                        f32(weights_dict, controller_path / "gain_weight"),
-                    ],
-                ),
+            jnp.stack(
+                [
+                    f32(weights_dict, controller_path / "forget_weight"),
+                    f32(weights_dict, controller_path / "gain_weight"),
+                ],
             ),
         ),
     )
@@ -338,25 +325,24 @@ def load_inkling2_loop_decoder(
     decoder: Decoder,
     weights_dict: Mapping[str, Array],
     loop_start: int,
-    unpadded_vocab_size: int,
 ) -> Decoder:
     model_path = ParameterPath("model.llm")
     embedding = decoder.embedding
     head = decoder.transformer.residual_head
     if not isinstance(embedding, UntiedEmbedding) or not isinstance(head, BlockAttnResHead):
         raise TypeError("Inkling decoders need an untied embedding and a block attention residual head.")
-    embeddings = f32(weights_dict, model_path / "embed" / "weight")[:unpadded_vocab_size]
+    embeddings = f32(weights_dict, model_path / "embed" / "weight")[: decoder.vocab_size]
     normalized_embeddings = rms_normalize(embeddings, head.config.epsilon) * f32(
         weights_dict,
         model_path / "embed_norm" / "weight",
     )
-    unembedding = f32(weights_dict, model_path / "unembed" / "weight")[:unpadded_vocab_size] * f32(
+    unembedding = f32(weights_dict, model_path / "unembed" / "weight")[: decoder.vocab_size] * f32(
         weights_dict,
         model_path / "norm" / "weight",
     )
     embedding_weights: dict[str, Array] = {
-        ParameterPath("embed.weight"): pad_rows(normalized_embeddings, decoder.vocab_size),
-        ParameterPath("unembed.weight"): pad_rows(unembedding, decoder.vocab_size),
+        ParameterPath("embed.weight"): normalized_embeddings,
+        ParameterPath("unembed.weight"): unembedding,
     }
     (channels,) = head.scaled_output_query.shape
     return load_as_at(

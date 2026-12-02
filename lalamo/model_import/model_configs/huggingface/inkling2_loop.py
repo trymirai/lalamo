@@ -10,7 +10,7 @@ from jaxtyping import Array
 from lalamo.model import Model
 from lalamo.model_import.loaders.inkling import load_inkling2_loop_decoder
 from lalamo.models import LanguageModel
-from lalamo.modules.activations import SoftCappedSiLU
+from lalamo.modules.activations import SiLU
 from lalamo.modules.attention_residual import (
     AttnResQKVReadConfig,
     AttnResReadConfig,
@@ -26,11 +26,11 @@ from lalamo.modules.normalization import NormalizationConfig, UpcastMode
 from lalamo.modules.token_mixers.attention import (
     AttentionConfig,
     KeyValueConvConfig,
+    L2ClipConfig,
     LogScalingConfig,
     ProjectionLayout,
     RelativeBiasConfig,
-    SinkSource,
-    aligned_rows,
+    StackedProjectionConfig,
 )
 from lalamo.modules.token_mixers.convolutions import SeparableCausalConvConfig
 from lalamo.modules.transformer import TransformerConfig
@@ -40,8 +40,6 @@ from lalamo.weight_matrix import CompressionImplementation
 from .common import HuggingFaceLMConfig
 
 __all__ = ["HFInkling2LoopConfig"]
-
-ROW_ALIGNMENT = 128
 
 
 @dataclass(frozen=True)
@@ -149,8 +147,8 @@ class HFInkling2LoopConfig(HuggingFaceLMConfig):
         attention_config = AttentionConfig(
             qkvg_projection_config=linear_config,
             out_projection_config=linear_config,
-            query_norm_config=None,
-            key_norm_config=None,
+            query_norm_config=L2ClipConfig(threshold=self.qk_l2_clip_threshold * head_dim**-0.5, epsilon=1e-6),
+            key_norm_config=L2ClipConfig(threshold=self.qk_l2_clip_threshold, epsilon=1e-6),
             num_heads=self.swa_num_attention_heads if is_sliding else self.num_attention_heads,
             num_groups=self.swa_num_key_value_heads if is_sliding else self.num_key_value_heads,
             head_dim=head_dim,
@@ -163,30 +161,26 @@ class HFInkling2LoopConfig(HuggingFaceLMConfig):
             has_out_biases=self.o_bias,
             has_gate=True,
             normalize_values=self.use_value_norm_no_gamma,
-            sink_source=SinkSource.PROJECTED,
-            relative_bias_config=RelativeBiasConfig(
-                num_channels=self.d_rel,
-                extent=self.sliding_window_size if is_sliding else self.rel_extent,
-                clip_threshold=self.rel_l2_clip_threshold,
-            ),
-            query_clip_threshold=self.qk_l2_clip_threshold * head_dim**-0.5,
-            key_clip_threshold=self.qk_l2_clip_threshold,
             log_scaling_config=(
                 None
                 if is_sliding
                 else LogScalingConfig(alpha=self.log_scaling_alpha, position_floor=self.log_scaling_n_floor)
             ),
-            projection_layout=(
-                ProjectionLayout.STACKED_QUERY_FIRST if is_sliding else ProjectionLayout.GROUPED_WITH_CONV_TAPS
+            stacked_projection_config=StackedProjectionConfig(
+                layout=ProjectionLayout.STACKED_QUERY_FIRST if is_sliding else ProjectionLayout.GROUPED_WITH_CONV_TAPS,
+                relative_bias_config=RelativeBiasConfig(
+                    num_channels=self.d_rel,
+                    extent=self.sliding_window_size if is_sliding else self.rel_extent,
+                    clip_config=L2ClipConfig(threshold=self.rel_l2_clip_threshold, epsilon=1e-6),
+                ),
+                key_value_conv_config=KeyValueConvConfig(conv_config=conv_config, kernel_size=self.sconv_kernel_size),
             ),
-            row_alignment=ROW_ALIGNMENT,
-            key_value_conv_config=KeyValueConvConfig(conv_config=conv_config, kernel_size=self.sconv_kernel_size),
         )
         output_conv_config = OutputConvConfig(conv_config=conv_config, kernel_size=self.sconv_kernel_size)
         moe_config = MixtureOfExpertsConfig(
             expert_config=DenseMLPConfig(
                 linear_config=linear_config,
-                activation=SoftCappedSiLU(soft_cap=self.mlp_gate_softcap),
+                activation=SiLU(soft_cap=self.mlp_gate_softcap),
                 has_up_biases=False,
                 has_down_biases=False,
                 gate_clipping=None,
@@ -238,7 +232,7 @@ class HFInkling2LoopConfig(HuggingFaceLMConfig):
                 hidden_dim=self.intermediate_size,
                 layer_order=self.layer_order,
             ),
-            vocab_size=aligned_rows(self.unpadded_vocab_size, ROW_ALIGNMENT),
+            vocab_size=self.unpadded_vocab_size,
         )
 
     def _load_weights(
@@ -253,6 +247,5 @@ class HFInkling2LoopConfig(HuggingFaceLMConfig):
             model.decoder,
             weights_dict,
             loop_start=self.loop_config.core_start,
-            unpadded_vocab_size=self.unpadded_vocab_size,
         )
         return eqx.tree_at(lambda m: (m.decoder,), model, (decoder,))

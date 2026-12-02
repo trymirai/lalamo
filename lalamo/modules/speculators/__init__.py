@@ -14,8 +14,8 @@ from .dflash import (
     DFlashSpeculatorConfig,
 )
 from .dspark import (
-    DSparkHead,
-    DSparkHeadConfig,
+    DSpark,
+    DSparkConfig,
     MarkovHeadType,
     mix_taps,
 )
@@ -38,8 +38,8 @@ __all__ = [
     "DFlashDraftState",
     "DFlashSpeculator",
     "DFlashSpeculatorConfig",
-    "DSparkHead",
-    "DSparkHeadConfig",
+    "DSpark",
+    "DSparkConfig",
     "MarkovHeadType",
     "Weaver",
     "WeaverBlock",

@@ -43,7 +43,7 @@ from lalamo.modules.speculators import (
     DFlareDraftConfig,
     DFlareSpeculator,
     DFlareSpeculatorConfig,
-    DSparkHeadConfig,
+    DSparkConfig,
     MarkovHeadType,
     mix_taps,
 )
@@ -53,7 +53,7 @@ from lalamo.utils.sharding import ShardingConfig
 
 CHANNELS, HEADS, GROUPS, HEAD_DIM, HIDDEN = 16, 4, 2, 4, 24
 BLOCK, TAPS, RANK, LAYERS = 4, 3, 6, 3
-VOCAB, UNPADDED_VOCAB, CHECKPOINT_VOCAB = 24, 21, 26
+VOCAB, CHECKPOINT_VOCAB = 21, 26
 TRAINED_WINDOW = 3  # of the sliding layers 0 and 2; layer 1 sees the whole context
 ROPE_BASE, EPSILON, SOFT_CAP = 100.0, 1e-6, 3.0
 ROWS = 9
@@ -126,7 +126,10 @@ def speculator_config(
             layer_configs=layer_configs,
             output_norm_config=norm_config,
         ),
-        dspark_config=DSparkHeadConfig(
+        adapter_config=DSparkConfig(
+            model_dim=CHANNELS,
+            vocab_size=VOCAB,
+            num_context_taps=3,
             markov_rank=RANK,
             markov_head_type=MarkovHeadType.RNN_HIDDEN,
             projection_config=linear_config,
@@ -187,7 +190,7 @@ class Problem:
         self.windows = windows
         self.checkpoint = random_checkpoint(seed)
         self.output_norm_scales = generator.uniform(0.5, 1.5, size=CHANNELS).astype(np.float32)
-        self.lm_head = (generator.normal(size=(UNPADDED_VOCAB, CHANNELS)) / np.sqrt(CHANNELS)).astype(np.float32)
+        self.lm_head = (generator.normal(size=(VOCAB, CHANNELS)) / np.sqrt(CHANNELS)).astype(np.float32)
         # What lalamo hands over: hidden states after layer visits, the final one normalized without scales.
         self.taps = generator.normal(size=(ROWS, TAPS, CHANNELS)).astype(np.float32)
         self.positions = np.arange(ROWS, dtype=np.int32)
@@ -198,7 +201,6 @@ class Problem:
             speculator_config(windows).init(EmptyInitializer(jnp.float32, self.sharding_config)),
             {name: jnp.asarray(tensor) for name, tensor in self.checkpoint.items()},
             jnp.asarray(self.output_norm_scales),
-            UNPADDED_VOCAB,
         )
 
     @property
@@ -366,7 +368,7 @@ def reference_chain(
     anchor: int,
     path: tuple[int, ...],
 ) -> tuple[np.ndarray, np.ndarray]:
-    """(logits [len(path), unpadded vocabulary], states after every step) of the tokens after `anchor`, `path[d]`
+    """(logits [len(path), vocabulary], states after every step) of the tokens after `anchor`, `path[d]`
     being the token chosen at proposal position d; the last token of the path conditions nothing."""
     checkpoint = problem.checkpoint
     hidden = reference_hidden(problem, position)
@@ -381,11 +383,7 @@ def reference_chain(
     previous = anchor
     logits, states = [], []
     for depth in range(len(path)):
-        embedding = (
-            checkpoint["markov_head.markov_w1.weight"][previous].astype(np.float64)
-            if previous < UNPADDED_VOCAB
-            else np.zeros(RANK)
-        )
+        embedding = checkpoint["markov_head.markov_w1.weight"][previous].astype(np.float64)
         inputs = np.concatenate([state, embedding, hidden[depth], context])
         projected = (
             checkpoint["markov_head.rnn_proj.weight"].astype(np.float64) @ inputs
@@ -406,7 +404,7 @@ def reference_chain(
 
 def chain(problem: Problem, position: int, anchor: int, path: tuple[int, ...]) -> tuple[np.ndarray, np.ndarray]:
     """The same chain through the modules: one head step per node of the path."""
-    head = problem.speculator.dspark_head
+    head = problem.speculator.adapter
     hidden = jnp.asarray(problem.hidden(position))
     context = head.mix_context(jnp.asarray(problem.taps[position - 1]))
     unembedding = jnp.asarray(problem.folded_lm_head)
@@ -470,9 +468,9 @@ def test_rows_marked_invalid_are_left_out_of_the_block(seed: int = 2) -> None:
 @pytest.mark.parametrize("seed", [0, 1])
 def test_head_logits_and_states_along_a_path_match_the_reference(seed: int) -> None:
     # Reference: `reference_chain`, the left-to-right loop of the serving implementation with the anchor as the
-    # first previous token. Token 22 lies past the unpadded vocabulary: its embedding row is dropped by the loader.
+    # first previous token. The checkpoint's table has more rows than the vocabulary: the loader drops the rest.
     problem = Problem(seed)
-    for anchor, path in ((3, (7, 0, 19)), (20, (22, 5, 5))):
+    for anchor, path in ((3, (7, 0, 19)), (20, (18, 5, 5))):
         expected_logits, expected_states = reference_chain(problem, 6, anchor, path)
         logits, states = chain(problem, 6, anchor, path)
         np.testing.assert_allclose(logits, expected_logits, rtol=RTOL, atol=ATOL)
@@ -483,7 +481,7 @@ def test_tap_mix_weights_are_the_bfloat16_softmax_with_the_final_norm_folded_in(
     # Spec of the loader: weight[tap, channel] = bfloat16(softmax(fuse_weight row))[tap], times the scales of the
     # target's output normalization for the final tap only.
     problem = Problem(3)
-    draft, head = problem.speculator.draft_model, problem.speculator.dspark_head
+    draft, head = problem.speculator.draft_model, problem.speculator.adapter
     loaded = [np.asarray(context.tap_weights) for context in draft.contexts] + [np.asarray(head.context_tap_weights)]
     for row, weights in enumerate(loaded):
         alpha = mix_weights(problem.checkpoint, row)
@@ -625,7 +623,7 @@ def test_sibling_nodes_stepped_together_agree_with_siblings_stepped_alone() -> N
     # MR: the step is a function of one node, so mapping it over the children of a parent (one state, one
     # hidden row, different tokens) gives what separate calls give.
     problem = Problem(12)
-    head = problem.speculator.dspark_head
+    head = problem.speculator.adapter
     hidden = jnp.asarray(problem.hidden(5))
     context = head.mix_context(jnp.asarray(problem.taps[4]))
     _, parent_state = head.step(head.initial_state(), 3, hidden[0], context, keychain=problem.keychain)
@@ -646,7 +644,7 @@ def test_logits_of_a_pool_are_the_full_logits_at_the_pool() -> None:
     # MR: the LM head acts row by row, so restricting it to a pool of tokens restricts the logits; the soft cap
     # is elementwise and bounds them.
     problem = Problem(13)
-    head = problem.speculator.dspark_head
+    head = problem.speculator.adapter
     hidden = jnp.asarray(problem.hidden(4))[0]
     correction, _ = head.step(
         head.initial_state(),
@@ -670,7 +668,7 @@ def test_logits_of_a_pool_are_the_full_logits_at_the_pool() -> None:
 def test_the_initial_state_is_zero_and_the_step_returns_float32() -> None:
     # Spec: the recurrence starts from a zero state at the anchor; results are float32 whatever comes in.
     problem = Problem(14)
-    head = problem.speculator.dspark_head
+    head = problem.speculator.adapter
     state = head.initial_state()
     assert state.shape == (RANK,) and not np.asarray(state).any()
     hidden = jnp.asarray(problem.hidden(3))[0].astype(jnp.bfloat16)

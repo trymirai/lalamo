@@ -2,10 +2,11 @@ from .attention import (
     Attention,
     AttentionConfig,
     KeyValueConvConfig,
+    L2ClipConfig,
     LogScalingConfig,
     ProjectionLayout,
     RelativeBiasConfig,
-    SinkSource,
+    StackedProjectionConfig,
 )
 from .convolutions import SeparableCausalConv, SeparableCausalConvConfig
 from .deltanet import DeltaNet, DeltaNetConfig
@@ -25,6 +26,7 @@ __all__ = [
     "DeltaNet",
     "DeltaNetConfig",
     "KeyValueConvConfig",
+    "L2ClipConfig",
     "LogScalingConfig",
     "Mamba2",
     "Mamba2Config",
@@ -34,10 +36,10 @@ __all__ = [
     "SeparableCausalConvConfig",
     "ShortConv",
     "ShortConvConfig",
-    "SinkSource",
     "SparseAttention",
     "SparseAttentionConfig",
     "SparseAttentionIndexer",
     "SparseAttentionIndexerConfig",
     "SparseAttentionStateLayer",
+    "StackedProjectionConfig",
 ]

@@ -41,12 +41,12 @@ __all__ = [
     "AttentionConfig",
     "AttentionResult",
     "KeyValueConvConfig",
+    "L2ClipConfig",
     "LogScalingConfig",
     "ProjectionLayout",
     "RelativeBiasConfig",
-    "SinkSource",
     "SparseMask",
-    "aligned_rows",
+    "StackedProjectionConfig",
 ]
 
 
@@ -59,26 +59,22 @@ def _rms_normalize(
     return (upcasted_inputs * jax.lax.rsqrt(variance + eps)).astype(inputs.dtype)
 
 
-def aligned_rows(rows: int, alignment: int) -> int:
-    return -(-rows // alignment) * alignment
+@dataclass(frozen=True)
+class L2ClipConfig(LalamoConfig):
+    threshold: float
+    epsilon: float
 
-
-def clip_norm(heads: Float[Array, "*dims channels"], threshold: float) -> Float[Array, "*dims channels"]:
-    upcast_heads = heads.astype(jnp.float32)
-    norms = jnp.linalg.norm(upcast_heads, axis=-1, keepdims=True)
-    return upcast_heads * jnp.minimum(threshold / (norms + 1e-6), 1.0)
-
-
-class SinkSource(StrEnum):
-    LEARNED = "learned"
-    PROJECTED = "projected"
+    def __call__(self, heads: Float[Array, "*dims channels"]) -> Float[Array, "*dims channels"]:
+        upcast_heads = heads.astype(jnp.float32)
+        norms = jnp.linalg.norm(upcast_heads, axis=-1, keepdims=True)
+        return upcast_heads * jnp.minimum(self.threshold / (norms + self.epsilon), 1.0)
 
 
 @dataclass(frozen=True)
 class RelativeBiasConfig(LalamoConfig):
     num_channels: int
     extent: int
-    clip_threshold: float
+    clip_config: L2ClipConfig
 
 
 @dataclass(frozen=True)
@@ -92,7 +88,6 @@ class LogScalingConfig(LalamoConfig):
 
 
 class ProjectionLayout(StrEnum):
-    FUSED = "fused"
     STACKED_QUERY_FIRST = "stacked_query_first"
     GROUPED_WITH_CONV_TAPS = "grouped_with_conv_taps"
 
@@ -104,6 +99,24 @@ class KeyValueConvConfig(LalamoConfig):
 
     def init(self, initializer: Initializer, channels: int) -> SeparableCausalConv:
         return self.conv_config.init(initializer, channels, self.kernel_size)
+
+
+@dataclass(frozen=True)
+class StackedProjectionConfig(LalamoConfig):
+    layout: ProjectionLayout
+    relative_bias_config: RelativeBiasConfig
+    key_value_conv_config: KeyValueConvConfig
+
+    def output_dims(self, num_heads: int, num_groups: int, head_dim: int) -> tuple[tuple[int, ...], ...]:
+        query_dim = num_heads * head_dim
+        key_value_dim = num_groups * head_dim
+        query_dims = (query_dim, query_dim, num_heads * self.relative_bias_config.num_channels, num_heads)
+        match self.layout:
+            case ProjectionLayout.STACKED_QUERY_FIRST:
+                return ((*query_dims, key_value_dim, key_value_dim),)
+            case ProjectionLayout.GROUPED_WITH_CONV_TAPS:
+                key_value_dims = (key_value_dim, num_groups * self.key_value_conv_config.kernel_size)
+                return (query_dims, key_value_dims, key_value_dims)
 
 
 class KeyValueProjection(NamedTuple):
@@ -214,8 +227,8 @@ class AttentionConfig(TokenMixerConfig):
     qkvg_projection_config: LinearConfig
     out_projection_config: LinearConfig
 
-    query_norm_config: NormalizationConfig | None
-    key_norm_config: NormalizationConfig | None
+    query_norm_config: NormalizationConfig | L2ClipConfig | None
+    key_norm_config: NormalizationConfig | L2ClipConfig | None
 
     num_heads: int
     num_groups: int
@@ -233,71 +246,31 @@ class AttentionConfig(TokenMixerConfig):
     # Scale-free RMS normalization on values
     normalize_values: bool = False
     is_kv_sharing: bool = False
-    sink_source: SinkSource = SinkSource.LEARNED
-    relative_bias_config: RelativeBiasConfig | None = None
-    query_clip_threshold: float | None = None
-    key_clip_threshold: float | None = None
     log_scaling_config: LogScalingConfig | None = None
-    projection_layout: ProjectionLayout = ProjectionLayout.FUSED
-    row_alignment: int = 1
-    key_value_conv_config: KeyValueConvConfig | None = None
+    stacked_projection_config: StackedProjectionConfig | None = None
 
     def __post_init__(self) -> None:
-        if self.sink_source == SinkSource.PROJECTED and not self.has_sinks:
-            raise ValueError("Projected sink logits require has_sinks.")
-        if self.projection_layout == ProjectionLayout.FUSED:
-            if (
-                self.relative_bias_config is not None
-                or self.sink_source == SinkSource.PROJECTED
-                or self.key_value_conv_config is not None
-                or self.row_alignment != 1
-            ):
-                raise ValueError(
-                    "Relative biases, projected sinks, key/value convolutions and row alignment"
-                    " need a stacked projection layout.",
-                )
-        elif (
-            not self.has_gate
-            or self.sink_source != SinkSource.PROJECTED
-            or self.relative_bias_config is None
-            or self.key_value_conv_config is None
+        if self.stacked_projection_config is not None and (
+            not self.has_sinks or not self.has_gate or self.is_kv_sharing
         ):
             raise ValueError(
-                "Stacked projection layouts expect a gate, projected sinks, a relative bias"
-                " and key/value convolutions.",
+                "Stacked projections always project per-token sinks and a gate, and their own keys and values."
             )
 
     @property
     def supports_paged_decode(self) -> bool:
-        return self.projection_layout == ProjectionLayout.FUSED and self.log_scaling_config is None
-
-    @property
-    def stacked_projection_dims(self) -> tuple[tuple[int, ...], ...]:
-        relative_bias_config = self.relative_bias_config
-        key_value_conv_config = self.key_value_conv_config
-        if relative_bias_config is None or key_value_conv_config is None:
-            raise ValueError("Stacked projections expect a relative bias and key/value convolutions.")
-        query_dim = self.num_heads * self.head_dim
-        key_value_dim = self.num_groups * self.head_dim
-        query_dims = (query_dim, query_dim, self.num_heads * relative_bias_config.num_channels, self.num_heads)
-        match self.projection_layout:
-            case ProjectionLayout.STACKED_QUERY_FIRST:
-                return ((*query_dims, key_value_dim, key_value_dim),)
-            case ProjectionLayout.GROUPED_WITH_CONV_TAPS:
-                key_value_dims = (key_value_dim, self.num_groups * key_value_conv_config.kernel_size)
-                return (query_dims, key_value_dims, key_value_dims)
-            case ProjectionLayout.FUSED:
-                raise ValueError("Fused attention projections are not stacked.")
+        return self.stacked_projection_config is None and self.log_scaling_config is None
 
     def init(
         self,
         initializer: Initializer,
         model_dim: int,
     ) -> "Attention":
-        if self.projection_layout != ProjectionLayout.FUSED:
-            qkvg_dims, *key_value_dims = (
-                tuple(aligned_rows(rows, self.row_alignment) for rows in part_dims)
-                for part_dims in self.stacked_projection_dims
+        if self.stacked_projection_config is not None:
+            qkvg_dims, *key_value_dims = self.stacked_projection_config.output_dims(
+                self.num_heads,
+                self.num_groups,
+                self.head_dim,
             )
             return _init_attention(self, initializer, model_dim, qkvg_dims, tuple(key_value_dims))
         q_output_dim = self.num_heads * self.head_dim
@@ -335,7 +308,7 @@ def _init_attention(
         has_biases=config.has_out_biases,
     )
 
-    if config.query_norm_config is not None:
+    if isinstance(config.query_norm_config, NormalizationConfig):
         query_norm = config.query_norm_config.init(
             initializer,
             input_dim=config.head_dim,
@@ -343,7 +316,7 @@ def _init_attention(
     else:
         query_norm = None
 
-    if config.key_norm_config is not None and not config.is_kv_sharing:
+    if isinstance(config.key_norm_config, NormalizationConfig) and not config.is_kv_sharing:
         key_norm = config.key_norm_config.init(
             initializer,
             input_dim=config.head_dim,
@@ -351,13 +324,12 @@ def _init_attention(
     else:
         key_norm = None
 
-    if config.has_sinks and config.sink_source == SinkSource.LEARNED:
+    if config.has_sinks and config.stacked_projection_config is None:
         sinks = initializer.zeros((config.num_heads,))
     else:
         sinks = None
 
-    relative_bias_config = config.relative_bias_config
-    key_value_conv_config = config.key_value_conv_config
+    stacked_config = config.stacked_projection_config
     key_value_dim = config.num_groups * config.head_dim
     return Attention(
         config=config,
@@ -368,8 +340,11 @@ def _init_attention(
         key_norm=key_norm,
         sinks=sinks,
         relative_profiles=(
-            initializer.zeros((relative_bias_config.num_channels, relative_bias_config.extent), dtype=jnp.float32)
-            if relative_bias_config is not None
+            initializer.zeros(
+                (stacked_config.relative_bias_config.num_channels, stacked_config.relative_bias_config.extent),
+                dtype=jnp.float32,
+            )
+            if stacked_config is not None
             else None
         ),
         key_value_projections=tuple(
@@ -381,9 +356,15 @@ def _init_attention(
             )
             for dims in key_value_output_dims
         ),
-        key_conv=key_value_conv_config.init(initializer, key_value_dim) if key_value_conv_config is not None else None,
+        key_conv=(
+            stacked_config.key_value_conv_config.init(initializer, key_value_dim)
+            if stacked_config is not None
+            else None
+        ),
         value_conv=(
-            key_value_conv_config.init(initializer, key_value_dim) if key_value_conv_config is not None else None
+            stacked_config.key_value_conv_config.init(initializer, key_value_dim)
+            if stacked_config is not None
+            else None
         ),
     )
 
@@ -425,7 +406,7 @@ class Attention(TokenMixerBase[AttentionConfig, KVCacheLayer, Float[Array, "suff
         projection: Float[Array, "tokens channels"],
         num_heads: int,
         norm: Normalization | None,
-        clip_threshold: float | None,
+        norm_config: NormalizationConfig | L2ClipConfig | None,
         positional_embeddings: PositionalEmbeddings | None,
     ) -> Float[Array, "tokens heads head_channels"]:
         heads = rearrange(
@@ -436,8 +417,8 @@ class Attention(TokenMixerBase[AttentionConfig, KVCacheLayer, Float[Array, "suff
         )
         if norm is not None:
             heads = call_vmapped_twice(norm, heads)
-        if clip_threshold is not None:
-            heads = clip_norm(heads, clip_threshold).astype(heads.dtype)
+        if isinstance(norm_config, L2ClipConfig):
+            heads = norm_config(heads).astype(heads.dtype)
         if positional_embeddings is not None:
             heads = call_vmapped(positional_embeddings.apply, heads, in_axes=1, out_axes=1)
         return heads
@@ -451,7 +432,7 @@ class Attention(TokenMixerBase[AttentionConfig, KVCacheLayer, Float[Array, "suff
             projection,
             self.config.num_heads,
             self.query_norm,
-            self.config.query_clip_threshold,
+            self.config.query_norm_config,
             positional_embeddings,
         )
 
@@ -465,7 +446,7 @@ class Attention(TokenMixerBase[AttentionConfig, KVCacheLayer, Float[Array, "suff
             key_projection,
             self.config.num_groups,
             self.key_norm,
-            self.config.key_clip_threshold,
+            self.config.key_norm_config,
             positional_embeddings,
         )
         values = rearrange(
@@ -537,15 +518,11 @@ class Attention(TokenMixerBase[AttentionConfig, KVCacheLayer, Float[Array, "suff
         *,
         keychain: Keychain,
     ) -> tuple[Float[Array, "suffix_tokens _"], ...]:
-        parts = call_vmapped(
+        return call_vmapped(
             (self.qkvg_projection, *self.key_value_projections)[projection_index],
             inputs,
             forward_pass_config=forward_pass_config.matmul_config,
             keychain=keychain,
-        )
-        return tuple(
-            part[:, :rows]
-            for part, rows in zip(parts, self.config.stacked_projection_dims[projection_index], strict=True)
         )
 
     def convolve(
@@ -574,6 +551,7 @@ class Attention(TokenMixerBase[AttentionConfig, KVCacheLayer, Float[Array, "suff
 
     def project_stacked_heads(
         self,
+        stacked_config: StackedProjectionConfig,
         inputs: QKVInputs,
         conv_states: KeyValueConvState | None,
         length_without_padding: Int[Array, ""] | int | None,
@@ -586,7 +564,7 @@ class Attention(TokenMixerBase[AttentionConfig, KVCacheLayer, Float[Array, "suff
         if self.key_conv is None or self.value_conv is None:
             raise ValueError("Stacked attention projections expect key/value convolutions.")
         query_keychain, key_keychain, value_keychain = keychain.split(3)
-        match self.config.projection_layout:
+        match stacked_config.layout:
             case ProjectionLayout.STACKED_QUERY_FIRST:
                 query_stack = self.project_stacked(0, inputs.query, forward_pass_config, keychain=query_keychain)
                 key_stack = (
@@ -625,8 +603,6 @@ class Attention(TokenMixerBase[AttentionConfig, KVCacheLayer, Float[Array, "suff
                 )
                 key_projection = KeyValueProjection(key_states, key_taps)
                 value_projection = KeyValueProjection(value_states, value_taps)
-            case ProjectionLayout.FUSED:
-                raise ValueError("Fused attention projections are not stacked.")
         key_conv = self.convolve(
             self.key_conv,
             key_projection,
@@ -675,7 +651,8 @@ class Attention(TokenMixerBase[AttentionConfig, KVCacheLayer, Float[Array, "suff
         sparse_mask: SparseMask | None = None,
     ) -> AttentionResult:
         qkvg_keychain, out_keychain = keychain.split(2)
-        if self.config.projection_layout == ProjectionLayout.FUSED:
+        stacked_config = self.config.stacked_projection_config
+        if stacked_config is None:
             if isinstance(inputs, QKVInputs):
                 raise TypeError("Fused attention projections take a single input.")
             queries, keys, values, _, gate = self.project_heads(
@@ -684,6 +661,7 @@ class Attention(TokenMixerBase[AttentionConfig, KVCacheLayer, Float[Array, "suff
             heads = ProjectedHeads(queries, keys, values, gate, None, None, None)
         else:
             heads = self.project_stacked_heads(
+                stacked_config,
                 inputs if isinstance(inputs, QKVInputs) else QKVInputs(query=inputs, key=None, value=None),
                 state.conv_states if state is not None else None,
                 length_without_padding,
@@ -826,18 +804,18 @@ class Attention(TokenMixerBase[AttentionConfig, KVCacheLayer, Float[Array, "suff
         key_positions: Int[Array, " src_tokens"],
         position_scales: Float[Array, " dst_tokens"] | None,
     ) -> Float[Array, "heads dst_tokens src_tokens"] | None:
-        relative_bias_config = self.config.relative_bias_config
-        if relative_bias_config is None or self.relative_profiles is None:
+        stacked_config = self.config.stacked_projection_config
+        if stacked_config is None or self.relative_profiles is None:
             if relative_states is not None:
                 raise ValueError("Relative states were given to an attention without a relative bias.")
             return None
         if relative_states is None:
             raise ValueError("An attention with a relative bias requires relative states.")
-        scaled_states = clip_norm(
+        relative_bias_config = stacked_config.relative_bias_config
+        scaled_states = relative_bias_config.clip_config(
             rearrange(
                 relative_states, "tokens (heads channels) -> tokens heads channels", heads=self.config.num_heads
             ),
-            relative_bias_config.clip_threshold,
         )
         if position_scales is not None:
             scaled_states = scaled_states * position_scales[:, None, None]
@@ -866,7 +844,7 @@ class Attention(TokenMixerBase[AttentionConfig, KVCacheLayer, Float[Array, "suff
         key_positions: Int[Array, " src_tokens"],
         position_scales: Float[Array, " dst_tokens"] | None,
     ) -> Float[Array, "heads dst_tokens src_tokens"] | None:
-        if (sink_logits is not None) != (self.config.sink_source == SinkSource.PROJECTED):
+        if (sink_logits is not None) != (self.config.stacked_projection_config is not None):
             raise ValueError("Sink logits must be given exactly when the attention projects its sinks.")
         (num_queries,) = query_positions.shape
         (num_keys,) = key_positions.shape

@@ -1,6 +1,6 @@
 from lalamo.module import ForwardPassMode, Keychain, KeychainBroadcastMode, LalamoConfig, LalamoModule
 
-from .activations import GELU, Activation, Identity, Sigmoid, SiLU, SoftCappedSiLU
+from .activations import GELU, Activation, Identity, Sigmoid, SiLU
 from .attention_residual import (
     AttnResQKVReadConfig,
     AttnResReadConfig,
@@ -107,7 +107,7 @@ from .routing_interventions import (
     WindowedRouting,
     WindowState,
 )
-from .speculator import Speculator, SpeculatorConfig
+from .speculator import DraftAdapter, DraftAdapterConfig, Speculator, SpeculatorConfig
 from .speculators import (
     DFlashDraftConfig,
     DFlashDraftModel,
@@ -146,6 +146,7 @@ from .token_mixers import (
     DeltaNet,
     DeltaNetConfig,
     KeyValueConvConfig,
+    L2ClipConfig,
     LogScalingConfig,
     Mamba2,
     Mamba2Config,
@@ -155,12 +156,12 @@ from .token_mixers import (
     SeparableCausalConvConfig,
     ShortConv,
     ShortConvConfig,
-    SinkSource,
     SparseAttention,
     SparseAttentionConfig,
     SparseAttentionIndexer,
     SparseAttentionIndexerConfig,
     SparseAttentionStateLayer,
+    StackedProjectionConfig,
 )
 from .token_mixers.indexer_cache import DynamicIndexerCacheLayer, IndexerCacheLayer, StaticIndexerCacheLayer
 from .token_mixers.kv_cache import (
@@ -227,6 +228,8 @@ __all__ = [
     "DeltaNetConfig",
     "DenseMLP",
     "DenseMLPConfig",
+    "DraftAdapter",
+    "DraftAdapterConfig",
     "DynamicIndexerCacheLayer",
     "DynamicKVCacheLayer",
     "EmbeddingBase",
@@ -246,6 +249,7 @@ __all__ = [
     "KeyValueConvState",
     "Keychain",
     "KeychainBroadcastMode",
+    "L2ClipConfig",
     "LalamoConfig",
     "LalamoModule",
     "LayerwiseRouting",
@@ -305,8 +309,6 @@ __all__ = [
     "SiLU",
     "Sigmoid",
     "SigmoidRouting",
-    "SinkSource",
-    "SoftCappedSiLU",
     "SoftmaxRouting",
     "SparseAttention",
     "SparseAttentionConfig",
@@ -315,6 +317,7 @@ __all__ = [
     "SparseAttentionStateLayer",
     "Speculator",
     "SpeculatorConfig",
+    "StackedProjectionConfig",
     "State",
     "StateLayerBase",
     "StaticIndexerCacheLayer",
