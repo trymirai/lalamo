@@ -510,26 +510,32 @@ def load_moe(
     batched_gate_up_path = _first_path(weights_dict, (gate_up_path, gate_up_path / "weight"))
 
     def stack_experts(expert_paths: Sequence[ParameterPath]) -> tuple[Array, Array | None, Array, Array | None]:
-        def stack(name: str) -> Array:
-            return jnp.stack([weights_dict[expert_path / name] for expert_path in expert_paths], axis=0)
+        def stack(parameter_path: ParameterPath) -> Array:
+            return jnp.stack([weights_dict[expert_path / parameter_path] for expert_path in expert_paths], axis=0)
 
-        up_weights = jnp.concatenate([stack(f"{up_proj_key}.weight"), stack(f"{gate_proj_key}.weight")], axis=1)
+        up_weights = jnp.concatenate(
+            [stack(ParameterPath(up_proj_key) / "weight"), stack(ParameterPath(gate_proj_key) / "weight")],
+            axis=1,
+        )
         up_biases = None
         if module.experts.up_projection.has_biases:
-            up_biases = jnp.concatenate([stack(f"{up_proj_key}.bias"), stack(f"{gate_proj_key}.bias")], axis=1)
+            up_biases = jnp.concatenate(
+                [stack(ParameterPath(up_proj_key) / "bias"), stack(ParameterPath(gate_proj_key) / "bias")],
+                axis=1,
+            )
         down_biases = None
         if module.experts.down_projection.has_biases:
-            down_biases = stack(f"{down_proj_key}.bias")
-        return up_weights, up_biases, stack(f"{down_proj_key}.weight"), down_biases
+            down_biases = stack(ParameterPath(down_proj_key) / "bias")
+        return up_weights, up_biases, stack(ParameterPath(down_proj_key) / "weight"), down_biases
 
     shared_paths = ()
     if num_shared:
-        if (path / "shared_expert" / "up_proj.weight") in weights_dict:
+        if (path / "shared_expert" / "up_proj" / "weight") in weights_dict:
             if num_shared != 1:
                 raise ValueError("Single shared expert path found but num_shared_experts != 1.")
             shared_paths = (path / "shared_expert",)
-        elif (path / "shared_experts" / "0" / "up_proj.weight") in weights_dict:
-            shared_paths = tuple(path / "shared_experts" / str(idx) for idx in range(num_shared))
+        elif (path / "shared_experts" / 0 / "up_proj" / "weight") in weights_dict:
+            shared_paths = tuple(path / "shared_experts" / idx for idx in range(num_shared))
         else:
             raise KeyError("Could not find shared expert weights in HF checkpoint.")
 
