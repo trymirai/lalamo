@@ -14,7 +14,9 @@ from jax.lax import DotAlgorithmPreset
 from jax.sharding import NamedSharding
 from jaxtyping import Array, Bool, Float, Int, Key
 
-from lalamo.compressed.incoherence import IncoherenceProcessor
+from lalamo.compressed.hybrid import HybridMatrix
+from lalamo.compressed.incoherence import HadamardProcessor, IncoherenceProcessor
+from lalamo.exportable import ExportResults
 from lalamo.initializer import Initializer
 from lalamo.module import (
     ForwardPassMode,
@@ -27,7 +29,7 @@ from lalamo.module import (
 )
 from lalamo.utils.registry_abc import RegistryABC
 from lalamo.utils.sharding import is_sharded, sharding_of, with_sharding
-from lalamo.weight_matrix import FullPrecisionMatrix, GradientEstimator, MatmulConfig
+from lalamo.weight_matrix import FullPrecisionMatrix, GradientEstimator, MatmulConfig, ShapeDtypeMatrix, WeightMatrix
 
 from .activations import Activation
 from .linear import Linear, LinearConfig
@@ -280,7 +282,22 @@ class DenseMLP(MLPBase[DenseMLPConfig]):
             added_sharding_axes=(self.sharding_config.resolve_axis(LogicalAxis.BATCH), None),
         )
 
-    def apply_gating(
+    def call_expert(
+        self,
+        expert_index: Int[Array, ""],
+        inputs: Float[Array, " channels"],
+        forward_pass_config: MLPForwardPassConfig = MLPForwardPassConfig(),
+        *,
+        keychain: Keychain,
+    ) -> Float[Array, " channels"]:
+        expert = jax.tree_util.tree_map(
+            lambda leaf: _take_moe_expert_leaf(leaf, expert_index, self.sharding_config),
+            self,
+            is_leaf=lambda leaf: isinstance(leaf, IncoherenceProcessor),
+        )
+        return expert.call_unbatched(inputs, forward_pass_config, keychain=keychain)
+
+    def _hidden_activations(
         self,
         up_proj: Float[Array, "*tokens hidden_channels"],
         gate: Float[Array, "*tokens hidden_channels"],
@@ -308,7 +325,7 @@ class DenseMLP(MLPBase[DenseMLPConfig]):
             forward_pass_config=forward_pass_config.matmul_config,
         )
         (result,) = self.down_projection(
-            self.apply_gating(up_proj, gate),
+            self._hidden_activations(up_proj, gate),
             keychain=down_keychain,
             forward_pass_config=forward_pass_config.matmul_config,
         )
@@ -328,7 +345,7 @@ class DenseMLP(MLPBase[DenseMLPConfig]):
             forward_pass_config=forward_pass_config.matmul_config,
         )
         (result,) = self.down_projection.call_ragged(
-            self.apply_gating(up_proj, gate),
+            self._hidden_activations(up_proj, gate),
             expert_indices,
             group_sizes,
             forward_pass_config=forward_pass_config.matmul_config,
@@ -455,7 +472,22 @@ class MixtureOfExpertsConfig(MLPConfig):
             has_biases=self.router_has_biases,
             is_sharded=False,
         )
-        gate = None
+        routed_experts = self.expert_config.init_mixture(
+            initializer,
+            self.num_routed_experts,
+            model_dim,
+            self.expert_hidden_dim,
+        )
+        if self.num_shared_experts > 0:
+            shared_experts = self.expert_config.init_mixture(
+                initializer,
+                self.num_shared_experts,
+                model_dim,
+                self.expert_hidden_dim,
+            )
+        else:
+            shared_experts = None
+
         if self.gate_config is not None:
             gate = self.gate_config.init(
                 initializer,
@@ -464,16 +496,15 @@ class MixtureOfExpertsConfig(MLPConfig):
                 has_biases=False,
                 is_sharded=False,
             )
+        else:
+            gate = None
+
         return MixtureOfExperts(
             config=self,
             sharding_config=initializer.sharding_config,
             router=router,
-            experts=self.expert_config.init_mixture(
-                initializer,
-                self.mixture_size,
-                model_dim,
-                self.expert_hidden_dim,
-            ),
+            routed_experts=routed_experts,
+            shared_experts=shared_experts,
             gate=gate,
             expert_bias=self.routing_function.init_biases(initializer, self.num_routed_experts),
         )
@@ -481,17 +512,40 @@ class MixtureOfExpertsConfig(MLPConfig):
 
 class MixtureOfExperts(MLPBase[MixtureOfExpertsConfig]):
     router: Linear
-    experts: DenseMLP
+    routed_experts: DenseMLP
+    shared_experts: DenseMLP | None
     gate: Linear | None
     expert_bias: Float[Array, " experts"] | None = None
 
+    def _validate_router(self) -> None:
+        router_weights = self.router.weights
+        if (
+            isinstance(router_weights, HybridMatrix)
+            and isinstance(router_weights.incoherence_signs, HadamardProcessor)
+            and router_weights.incoherence_signs.input_signs is not None
+        ):
+            return
+        leaves = jax.tree.leaves(
+            self,
+            is_leaf=lambda leaf: isinstance(leaf, WeightMatrix) and not isinstance(leaf, HybridMatrix),
+        )
+        if any(
+            isinstance(leaf, WeightMatrix) and not isinstance(leaf, (FullPrecisionMatrix, ShapeDtypeMatrix))
+            for leaf in leaves
+        ):
+            raise RuntimeError("Uzu does not support unrotated routers within quantized models.")
+
+    def export(self) -> ExportResults:
+        self._validate_router()
+        return super().export()
+
     @property
     def model_dim(self) -> int:
-        return self.experts.model_dim
+        return self.routed_experts.model_dim
 
     @property
     def hidden_dim(self) -> int:
-        return self.experts.hidden_dim
+        return self.routed_experts.hidden_dim
 
     @eqx.filter_jit
     def __call__(
@@ -515,24 +569,21 @@ class MixtureOfExperts(MLPBase[MixtureOfExpertsConfig]):
             case _:
                 raise ValueError(f"Unsupported forward pass mode: {forward_pass_config.mode}")
 
-    def _call_expert(
+    def _shared_expert_weight(
         self,
-        expert_index: Int[Array, ""],
         inputs: Float[Array, " channels"],
         forward_pass_config: MLPForwardPassConfig = MLPForwardPassConfig(),
         *,
         keychain: Keychain,
-    ) -> Float[Array, " channels"]:
-        expert = jax.tree_util.tree_map(
-            lambda leaf: _take_moe_expert_leaf(leaf, expert_index, self.sharding_config),
-            self.experts,
-            is_leaf=lambda leaf: isinstance(leaf, IncoherenceProcessor),
-        )
-        return expert.call_unbatched(
-            inputs,
-            forward_pass_config,
-            keychain=keychain,
-        )
+    ) -> Float[Array, " one"]:
+        if self.gate is not None:
+            (gate_value,) = self.gate(
+                inputs.astype(jnp.float32),
+                keychain=keychain,
+                forward_pass_config=forward_pass_config.matmul_config,
+            )
+            return jax.nn.sigmoid(gate_value)
+        return jnp.ones((1,), dtype=jnp.float32)
 
     def _route(
         self,
@@ -541,50 +592,17 @@ class MixtureOfExperts(MLPBase[MixtureOfExpertsConfig]):
         *,
         keychain: Keychain,
     ) -> RoutingMap:
-        router_keychain, gate_keychain = keychain.split()
         (router_logits,) = self.router(
             token_input.astype(jnp.float32),
-            keychain=router_keychain,
+            keychain=keychain,
             forward_pass_config=forward_pass_config.matmul_config,
         )
         # reshard keeps the vmapped token axis sharded, unlike device_put.
         router_logits = jax.sharding.reshard(router_logits, self.sharding_config.make_sharding((None,)))
-        routing = self.config.routing_function.call_unbatched(
+        return self.config.routing_function.call_unbatched(
             router_logits,
             biases=self.expert_bias,
             num_active=self.config.num_active_routed_experts,
-        )
-        if self.config.num_shared_experts == 0:
-            return routing
-        shared_weight = jnp.array(1.0, dtype=jnp.float32)
-        if self.gate is not None:
-            (gate_value,) = self.gate(
-                token_input.astype(jnp.float32),
-                keychain=gate_keychain,
-                forward_pass_config=forward_pass_config.matmul_config,
-            )
-            shared_weight = jax.nn.sigmoid(gate_value).squeeze(axis=0)
-        return RoutingMap(
-            active_expert_indices=jnp.concatenate(
-                (
-                    jnp.arange(
-                        self.config.num_shared_experts,
-                        out_sharding=self.sharding_config.make_sharding((None,)),
-                    ),
-                    routing.active_expert_indices + self.config.num_shared_experts,
-                )
-            ),
-            active_expert_weights=jnp.concatenate(
-                (
-                    jnp.full(
-                        (self.config.num_shared_experts,),
-                        shared_weight,
-                        dtype=routing.active_expert_weights.dtype,
-                        out_sharding=self.sharding_config.make_sharding((None,)),
-                    ),
-                    routing.active_expert_weights,
-                )
-            ),
         )
 
     def _call_decode_token(
@@ -594,10 +612,10 @@ class MixtureOfExperts(MLPBase[MixtureOfExpertsConfig]):
         *,
         keychain: Keychain,
     ) -> Float[Array, " channels"]:
-        routing_keychain, expert_keychain = keychain.split()
+        routing_keychain, expert_keychain, shared_weight_keychain, shared_expert_keychain = keychain.split(4)
         routing = self._route(token_input, forward_pass_config, keychain=routing_keychain)
         expert_outputs = call_vmapped(
-            self._call_expert,
+            self.routed_experts.call_expert,
             routing.active_expert_indices,
             token_input,
             forward_pass_config=forward_pass_config,
@@ -605,7 +623,23 @@ class MixtureOfExperts(MLPBase[MixtureOfExpertsConfig]):
             in_axes=(0, None),
         )
         weighted_outputs = expert_outputs.astype(jnp.float32) * routing.active_expert_weights[:, None]
-        return weighted_outputs.sum(axis=0).astype(token_input.dtype)
+        result = weighted_outputs.sum(axis=0)
+        if self.shared_experts is not None:
+            shared_weight = self._shared_expert_weight(
+                token_input,
+                forward_pass_config,
+                keychain=shared_weight_keychain,
+            )
+            shared_outputs = call_vmapped(
+                self.shared_experts.call_expert,
+                jnp.arange(self.config.num_shared_experts),
+                token_input,
+                forward_pass_config=forward_pass_config,
+                keychain=shared_expert_keychain,
+                in_axes=(0, None),
+            )
+            result = result + shared_weight * shared_outputs.astype(jnp.float32).sum(axis=0)
+        return result.astype(token_input.dtype)
 
     @eqx.filter_jit
     def call_decode_mode(
@@ -615,6 +649,7 @@ class MixtureOfExperts(MLPBase[MixtureOfExpertsConfig]):
         *,
         keychain: Keychain,
     ) -> Float[Array, "batch suffix_tokens channels"]:
+        self._validate_router()
         return call_vmapped_twice(
             self._call_decode_token,
             inputs,
@@ -623,14 +658,14 @@ class MixtureOfExperts(MLPBase[MixtureOfExpertsConfig]):
             added_sharding_axes=(self.sharding_config.resolve_axis(LogicalAxis.BATCH), None),
         )
 
-    def _call_ragged_experts(
+    def _call_ragged_routed_experts(
         self,
         flattened_inputs: Float[Array, "tokens channels"],
         flattened_padding_mask: Bool[Array, " tokens"],
         routing_map: RoutingMap,
         forward_pass_config: MLPForwardPassConfig,
     ) -> Float[Array, "tokens channels"]:
-        num_experts = self.config.mixture_size
+        num_experts = self.config.num_routed_experts
         replicated_vector_sharding = self.sharding_config.make_sharding((None,))
         replicated_matrix_sharding = self.sharding_config.make_sharding((None, None))
         active_expert_indices = with_sharding(routing_map.active_expert_indices, replicated_matrix_sharding)
@@ -655,7 +690,7 @@ class MixtureOfExperts(MLPBase[MixtureOfExpertsConfig]):
 
         replicated_inputs = with_sharding(flattened_inputs, replicated_matrix_sharding)
         expert_inputs = replicated_inputs.at[token_indices].get(out_sharding=replicated_matrix_sharding)
-        expert_outputs = self.experts.call_ragged_mixture(
+        expert_outputs = self.routed_experts.call_ragged_mixture(
             expert_inputs,
             safe_expert_indices,
             group_sizes,
@@ -681,7 +716,7 @@ class MixtureOfExperts(MLPBase[MixtureOfExpertsConfig]):
             self.sharding_config.resolve_sharding((LogicalAxis.BATCH, None)),
         )
 
-    def _call_chunked_experts(
+    def _call_chunked_routed_experts(
         self,
         flattened_inputs: Float[Array, "tokens channels"],
         flattened_padding_mask: Bool[Array, " tokens"],
@@ -697,7 +732,7 @@ class MixtureOfExperts(MLPBase[MixtureOfExpertsConfig]):
 
         active_selection = jax.nn.one_hot(
             routing_map.active_expert_indices,
-            self.config.mixture_size,
+            self.config.num_routed_experts,
             dtype=routing_map.active_expert_weights.dtype,
         )
         token_mask: Bool[Array, "experts tokens"] = rearrange(
@@ -716,7 +751,7 @@ class MixtureOfExperts(MLPBase[MixtureOfExpertsConfig]):
         )
         expert_weights = jnp.where(token_mask, expert_weights, 0.0)
         expert_weights = with_sharding(expert_weights, mixture_sharding)
-        expert_indices = with_sharding(jnp.arange(self.config.mixture_size), mixture_vector_sharding)
+        expert_indices = with_sharding(jnp.arange(self.config.num_routed_experts), mixture_vector_sharding)
 
         chunk_size = math.ceil(num_tokens * forward_pass_config.moe_chunk_size_ratio)
         num_padded_tokens = math.ceil(num_tokens / chunk_size) * chunk_size
@@ -759,12 +794,12 @@ class MixtureOfExperts(MLPBase[MixtureOfExpertsConfig]):
             )
 
             expert_vmapped_keys = current_chunk_keychain.broadcast(
-                (self.config.mixture_size,),
+                (self.config.num_routed_experts,),
             ).vmapped_keys
             expert_vmapped_keys = with_sharding(expert_vmapped_keys, mixture_vector_sharding)
             expert_batch_keys = jax.random.split(
                 current_chunk_keychain.batch_key,
-                self.config.mixture_size,
+                self.config.num_routed_experts,
             )
             expert_batch_keys = with_sharding(expert_batch_keys, mixture_vector_sharding)
 
@@ -786,7 +821,7 @@ class MixtureOfExperts(MLPBase[MixtureOfExpertsConfig]):
                     self.sharding_config.make_sharding((None, None)),
                 )
                 expert_outputs = call_vmapped(
-                    partial(self._call_expert, expert_index),
+                    partial(self.routed_experts.call_expert, expert_index),
                     chunk_inputs,
                     forward_pass_config=forward_pass_config,
                     keychain=expert_keychain,
@@ -839,6 +874,7 @@ class MixtureOfExperts(MLPBase[MixtureOfExpertsConfig]):
         *,
         keychain: Keychain,
     ) -> Float[Array, "batch suffix_tokens channels"]:
+        self._validate_router()
         batch_size, sequence_length, _ = inputs.shape
         if lengths_without_padding is None:
             lengths_without_padding = jnp.ones(batch_size, dtype=jnp.int32) * sequence_length
@@ -858,7 +894,7 @@ class MixtureOfExperts(MLPBase[MixtureOfExpertsConfig]):
                 sharding_config=token_keychain.sharding_config,
             )
 
-        routing_keychain, expert_keychain = keychain.split()
+        routing_keychain, expert_keychain, shared_weight_keychain, shared_expert_keychain = keychain.split(4)
         routing_map = call_vmapped(
             self._route,
             flattened_inputs,
@@ -867,8 +903,8 @@ class MixtureOfExperts(MLPBase[MixtureOfExpertsConfig]):
             added_sharding_axis=self.sharding_config.resolve_axis(LogicalAxis.BATCH),
         )
 
-        up_weights = self.experts.up_projection.weights
-        down_weights = self.experts.down_projection.weights
+        up_weights = self.routed_experts.up_projection.weights
+        down_weights = self.routed_experts.down_projection.weights
         use_ragged = (
             isinstance(up_weights, FullPrecisionMatrix)
             and isinstance(down_weights, FullPrecisionMatrix)
@@ -876,20 +912,40 @@ class MixtureOfExperts(MLPBase[MixtureOfExpertsConfig]):
             and not is_sharded(sharding_of(down_weights.weights))
         )
         if use_ragged:
-            expert_result = self._call_ragged_experts(
+            expert_result = self._call_ragged_routed_experts(
                 flattened_inputs,
                 flattened_padding_mask,
                 routing_map,
                 forward_pass_config,
             )
         else:
-            expert_result = self._call_chunked_experts(
+            expert_result = self._call_chunked_routed_experts(
                 flattened_inputs,
                 flattened_padding_mask,
                 routing_map,
                 forward_pass_config,
                 keychain=expert_keychain,
             )
+
+        if self.shared_experts is not None:
+            shared_weights = call_vmapped(
+                self._shared_expert_weight,
+                flattened_inputs,
+                forward_pass_config=forward_pass_config,
+                keychain=flatten_token_keychain(shared_weight_keychain),
+                added_sharding_axis=self.sharding_config.resolve_axis(LogicalAxis.BATCH),
+            )
+            shared_weights = jnp.where(flattened_padding_mask[:, None], shared_weights, 0.0)
+            shared_outputs = call_vmapped_twice(
+                self.shared_experts.call_expert,
+                jnp.arange(self.config.num_shared_experts),
+                flattened_inputs,
+                forward_pass_config=forward_pass_config,
+                keychain=shared_expert_keychain,
+                in_axes=((0, None), (None, 0)),
+                added_sharding_axes=(None, self.sharding_config.resolve_axis(LogicalAxis.BATCH)),
+            )
+            expert_result = expert_result + shared_weights * shared_outputs.astype(jnp.float32).sum(axis=0)
 
         return rearrange(
             expert_result.astype(inputs.dtype),

@@ -165,19 +165,19 @@ def load_inkling_moe(
     return load_as_at(
         lambda module: (
             module.router,
-            module.experts.up_projection,
-            module.experts.down_projection,
+            module.routed_experts.up_projection,
+            module.routed_experts.down_projection,
             module.expert_bias,
         ),
         moe,
         (
             load_linear_matrix(moe.router, f32(weights_dict, mlp_path / "gate" / "weight") * gamma),
             load_linear_matrix(
-                moe.experts.up_projection,
+                moe.routed_experts.up_projection,
                 jnp.concatenate([gate_up[:, 1::2], gate_up[:, 0::2]], axis=1),
             ),
             load_linear_matrix(
-                moe.experts.down_projection,
+                moe.routed_experts.down_projection,
                 dequantize_experts(weights_dict, mlp_path / "experts" / "w2_weight"),
             ),
             weights_dict[mlp_path / "gate" / "bias"],

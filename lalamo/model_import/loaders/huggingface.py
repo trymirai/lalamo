@@ -509,42 +509,67 @@ def load_moe(
     down_path = experts_path / "down_proj"
     batched_gate_up_path = _first_path(weights_dict, (gate_up_path, gate_up_path / "weight"))
 
-    def stack_experts(expert_paths: Sequence[ParameterPath]) -> tuple[Array, Array | None, Array, Array | None]:
-        def stack(parameter_path: ParameterPath) -> Array:
-            return jnp.stack([weights_dict[expert_path / parameter_path] for expert_path in expert_paths], axis=0)
-
-        up_weights = jnp.concatenate(
-            [stack(ParameterPath(up_proj_key) / "weight"), stack(ParameterPath(gate_proj_key) / "weight")],
-            axis=1,
+    def load_projection(template: Linear, weights: Array, biases: Array | None) -> Linear:
+        return _update_linear(
+            template,
+            load_full_precision(template.weights, weights),
+            biases,
         )
-        up_biases = None
-        if module.experts.up_projection.has_biases:
-            up_biases = jnp.concatenate(
-                [stack(ParameterPath(up_proj_key) / "bias"), stack(ParameterPath(gate_proj_key) / "bias")],
-                axis=1,
-            )
-        down_biases = None
-        if module.experts.down_projection.has_biases:
-            down_biases = stack(ParameterPath(down_proj_key) / "bias")
-        return up_weights, up_biases, stack(ParameterPath(down_proj_key) / "weight"), down_biases
 
-    shared_paths = ()
-    if num_shared:
-        if (path / "shared_expert" / "up_proj" / "weight") in weights_dict:
+    def load_dense_experts(
+        template: DenseMLP,
+        gate_up_weights: Array,
+        gate_up_biases: Array | None,
+        down_weights: Array,
+        down_biases: Array | None,
+    ) -> DenseMLP:
+        return load_as_at(
+            _dense_mlp_projections,
+            template,
+            (
+                load_projection(template.up_projection, gate_up_weights, gate_up_biases),
+                load_projection(template.down_projection, down_weights, down_biases),
+            ),
+        )
+
+    def stack_experts(template: DenseMLP, expert_paths: Sequence[ParameterPath]) -> DenseMLP:
+        def stack(name: str) -> Array:
+            return jnp.stack([weights_dict[expert_path / name] for expert_path in expert_paths], axis=0)
+
+        gate_up_weights = jnp.concatenate([stack(f"{up_proj_key}.weight"), stack(f"{gate_proj_key}.weight")], axis=1)
+        gate_up_biases = (
+            jnp.concatenate([stack(f"{up_proj_key}.bias"), stack(f"{gate_proj_key}.bias")], axis=1)
+            if template.up_projection.has_biases
+            else None
+        )
+        down_biases = stack(f"{down_proj_key}.bias") if template.down_projection.has_biases else None
+        return load_dense_experts(
+            template,
+            gate_up_weights,
+            gate_up_biases,
+            stack(f"{down_proj_key}.weight"),
+            down_biases,
+        )
+
+    def load_shared_experts() -> DenseMLP | None:
+        if module.shared_experts is None:
+            return None
+        if (path / "shared_expert" / "up_proj.weight") in weights_dict:
             if num_shared != 1:
                 raise ValueError("Single shared expert path found but num_shared_experts != 1.")
             shared_paths = (path / "shared_expert",)
-        elif (path / "shared_experts" / 0 / "up_proj" / "weight") in weights_dict:
-            shared_paths = tuple(path / "shared_experts" / idx for idx in range(num_shared))
+        elif (path / "shared_experts" / "0" / "up_proj.weight") in weights_dict:
+            shared_paths = tuple(path / "shared_experts" / str(idx) for idx in range(num_shared))
         else:
             raise KeyError("Could not find shared expert weights in HF checkpoint.")
+        return stack_experts(module.shared_experts, shared_paths)
 
     if (experts_path / "gate_up_proj_blocks") in weights_dict:
         gate_up_blocks = weights_dict[experts_path / "gate_up_proj_blocks"]
         gate_up_scales = weights_dict[experts_path / "gate_up_proj_scales"]
         gate_up_blocks, gate_up_scales = _stack_gpt_oss_gate_up(gate_up_blocks, gate_up_scales)
         gate_up_weights = _load_mxfp4_matrix(
-            module.experts.up_projection.weights,
+            module.routed_experts.up_projection.weights,
             gate_up_blocks,
             gate_up_scales,
             group_size=16,
@@ -562,14 +587,14 @@ def load_moe(
         gate_up_bias = jnp.concatenate((up_bias, gate_bias), axis=-1)
 
         up_projection = _update_linear(
-            module.experts.up_projection,
+            module.routed_experts.up_projection,
             gate_up_weights,
             gate_up_bias,
         )
 
         down_blocks = weights_dict[experts_path / "down_proj_blocks"]
         down_weights = _load_mxfp4_matrix(
-            module.experts.down_projection.weights,
+            module.routed_experts.down_projection.weights,
             down_blocks,
             weights_dict[experts_path / "down_proj_scales"],
             implementation=implementation,
@@ -579,37 +604,41 @@ def load_moe(
             down_biases = jnp.broadcast_to(down_biases, (down_blocks.shape[0], down_biases.shape[0]))
 
         down_projection = _update_linear(
-            module.experts.down_projection,
+            module.routed_experts.down_projection,
             down_weights,
             down_biases,
         )
 
+        routed_experts = load_as_at(
+            lambda m: (m.up_projection, m.down_projection),
+            module.routed_experts,
+            (up_projection, down_projection),
+        )
+        shared_experts = load_shared_experts()
+    elif batched_gate_up_path is not None:
+        suffix = batched_gate_up_path.removeprefix(gate_up_path)
+        gate_up_weights = weights_dict[batched_gate_up_path]
+        down_weights = weights_dict[ParameterPath(f"{down_path}{suffix}")]
+
+        intermediate_size_2 = gate_up_weights.shape[1]
+        intermediate_size = intermediate_size_2 // 2
+        gate_weights = gate_up_weights[:, :intermediate_size, :]
+        up_weights = gate_up_weights[:, intermediate_size:, :]
+        combined_up_gate_weights = jnp.concatenate([up_weights, gate_weights], axis=1)
+        routed_experts = load_dense_experts(
+            module.routed_experts,
+            combined_up_gate_weights,
+            None,
+            down_weights,
+            None,
+        )
+        shared_experts = load_shared_experts()
     else:
-        if batched_gate_up_path is not None:
-            suffix = batched_gate_up_path.removeprefix(gate_up_path)
-            gate_up_weights = weights_dict[batched_gate_up_path]
-            gate_weights, up_weights = jnp.split(gate_up_weights, 2, axis=1)
-            up_weights = jnp.concatenate([up_weights, gate_weights], axis=1)
-            down_weights = weights_dict[ParameterPath(f"{down_path}{suffix}")]
-            up_biases, down_biases = None, None
-            if shared_paths:
-                shared_up, up_biases, shared_down, down_biases = stack_experts(shared_paths)
-                up_weights = jnp.concatenate((shared_up, up_weights), axis=0)
-                down_weights = jnp.concatenate((shared_down, down_weights), axis=0)
-        else:
-            up_weights, up_biases, down_weights, down_biases = stack_experts(
-                (*shared_paths, *(experts_path / str(idx) for idx in range(num_routed))),
-            )
-        up_projection = _update_linear(
-            module.experts.up_projection,
-            load_full_precision(module.experts.up_projection.weights, up_weights),
-            up_biases,
+        routed_experts = stack_experts(
+            module.routed_experts,
+            tuple(experts_path / str(idx) for idx in range(num_routed)),
         )
-        down_projection = _update_linear(
-            module.experts.down_projection,
-            load_full_precision(module.experts.down_projection.weights, down_weights),
-            down_biases,
-        )
+        shared_experts = load_shared_experts()
 
     gate = None
     if module.gate is not None:
@@ -627,9 +656,9 @@ def load_moe(
         expert_bias = weights_dict[path / "expert_bias"]
 
     return load_as_at(
-        lambda m: (m.router, m.experts.up_projection, m.experts.down_projection, m.gate, m.expert_bias),
+        lambda m: (m.router, m.routed_experts, m.shared_experts, m.gate, m.expert_bias),
         module,
-        (router, up_projection, down_projection, gate, expert_bias),
+        (router, routed_experts, shared_experts, gate, expert_bias),
     )
 
 

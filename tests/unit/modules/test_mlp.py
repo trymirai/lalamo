@@ -9,7 +9,7 @@ from jax.sharding import Mesh, NamedSharding, Sharding
 from jaxtyping import Array
 
 from lalamo.compressed import HybridSpec, IntSpec, LowRankSpec
-from lalamo.compressed.incoherence import HadamardSpec
+from lalamo.compressed.incoherence import HadamardSpec, IncoherenceProcessingMode
 from lalamo.initializer import EmptyInitializer, RandomInitializer
 from lalamo.module import ForwardPassMode, Keychain, LogicalAxis
 from lalamo.modules.activations import Identity, SiLU
@@ -23,7 +23,8 @@ from lalamo.modules.mlp import (
     SoftmaxRouting,
 )
 from lalamo.utils.sharding import ShardingConfig
-from lalamo.weight_matrix import FullPrecisionMatrix, FullPrecisionSpec, WeightMatrixSpec
+from lalamo.utils.surgery import map_nodes_of_type
+from lalamo.weight_matrix import FullPrecisionMatrix, FullPrecisionSpec, WeightMatrix, WeightMatrixSpec
 from tests.common import assert_close
 from tests.helpers import make_sharding, make_test_sharding_config
 
@@ -92,6 +93,35 @@ def _dense_mlp(config: DenseMLPConfig | None = None) -> DenseMLP:
     )
 
 
+def _expert_mlp(
+    config: DenseMLPConfig,
+    mixture_size: int,
+    weight_spec: WeightMatrixSpec,
+    *,
+    offset: int,
+    is_sharded: bool,
+) -> DenseMLP:
+    expert_bias_sharding = make_sharding((None, None))
+    return DenseMLP(
+        config=config,
+        sharding_config=make_test_sharding_config(),
+        up_projection=_linear(
+            _moe_array((mixture_size, 2 * HIDDEN_DIM, MODEL_DIM), offset=offset),
+            jax.device_put(_moe_array((mixture_size, 2 * HIDDEN_DIM), offset=offset + 100), expert_bias_sharding),
+            (HIDDEN_DIM, HIDDEN_DIM),
+            weight_spec,
+            is_sharded=is_sharded,
+        ),
+        down_projection=_linear(
+            _moe_array((mixture_size, MODEL_DIM, HIDDEN_DIM), offset=offset + 200),
+            jax.device_put(_moe_array((mixture_size, MODEL_DIM), offset=offset + 300), expert_bias_sharding),
+            (MODEL_DIM,),
+            weight_spec,
+            is_sharded=is_sharded,
+        ),
+    )
+
+
 def _moe(
     *,
     num_active_routed_experts: int = 1,
@@ -128,23 +158,23 @@ def _moe(
             (NUM_ROUTED_EXPERTS,),
             is_sharded=False,
         ),
-        experts=DenseMLP(
-            config=expert_config,
-            sharding_config=make_test_sharding_config(),
-            up_projection=_linear(
-                _moe_array((config.mixture_size, 2 * HIDDEN_DIM, MODEL_DIM), offset=200),
-                _moe_array((config.mixture_size, 2 * HIDDEN_DIM), offset=300),
-                (HIDDEN_DIM, HIDDEN_DIM),
+        routed_experts=_expert_mlp(
+            expert_config,
+            NUM_ROUTED_EXPERTS,
+            expert_weight_spec,
+            offset=200,
+            is_sharded=routed_experts_sharded,
+        ),
+        shared_experts=(
+            _expert_mlp(
+                expert_config,
+                num_shared_experts,
                 expert_weight_spec,
-                is_sharded=routed_experts_sharded,
-            ),
-            down_projection=_linear(
-                _moe_array((config.mixture_size, MODEL_DIM, HIDDEN_DIM), offset=400),
-                _moe_array((config.mixture_size, MODEL_DIM), offset=500),
-                (MODEL_DIM,),
-                expert_weight_spec,
-                is_sharded=routed_experts_sharded,
-            ),
+                offset=700,
+                is_sharded=False,
+            )
+            if num_shared_experts > 0
+            else None
         ),
         gate=(
             _linear(
@@ -208,14 +238,14 @@ def _routed_moe_token_reference(module: MixtureOfExperts, inputs: Array) -> Arra
     active_weights = jax.nn.softmax(active_logits)
     result = jnp.zeros((module.model_dim,), dtype=inputs.dtype)
     for active_idx, active_weight in zip(jax.device_get(active_indices), active_weights, strict=True):
-        expert_idx = int(active_idx) + module.config.num_shared_experts
-        result = result + _expert_reference(module.experts, expert_idx, inputs) * active_weight
+        result = result + _expert_reference(module.routed_experts, int(active_idx), inputs) * active_weight
     shared_weight = jnp.array(1.0, dtype=inputs.dtype)
     if module.gate is not None:
         gate_weights = jnp.asarray(jax.device_get(module.gate.weights.decompress()))
         shared_weight = jax.nn.sigmoid((gate_weights @ inputs).squeeze())
-    for expert_idx in range(module.config.num_shared_experts):
-        result = result + _expert_reference(module.experts, expert_idx, inputs) * shared_weight
+    if module.shared_experts is not None:
+        for expert_idx in range(module.config.num_shared_experts):
+            result = result + _expert_reference(module.shared_experts, expert_idx, inputs) * shared_weight
     return result
 
 
@@ -272,18 +302,17 @@ def _differentiable_moe_reference(
         router_logits = router_logits + module.router.biases
     active_logits, active_indices = jax.lax.top_k(router_logits, module.config.num_active_routed_experts)
     active_weights = jax.nn.softmax(active_logits)
-    expert_outputs = call_experts(module.experts)
-    routed_outputs = expert_outputs[:, :, module.config.num_shared_experts :]
+    routed_outputs = call_experts(module.routed_experts)
     active_outputs = jnp.take_along_axis(routed_outputs, active_indices[..., None], axis=2)
     result = jnp.sum(active_outputs * active_weights[..., None], axis=2)
 
-    if module.config.num_shared_experts:
+    if module.shared_experts is not None:
         shared_weight = jnp.ones((*inputs.shape[:2], 1), dtype=inputs.dtype)
         if module.gate is not None:
             gate_weights = module.gate.weights
             assert isinstance(gate_weights, FullPrecisionMatrix)
             shared_weight = jax.nn.sigmoid(jnp.einsum("bti,oi->bto", inputs, gate_weights.decompress()))
-        result = result + shared_weight * expert_outputs[:, :, : module.config.num_shared_experts].sum(axis=2)
+        result = result + shared_weight * call_experts(module.shared_experts).sum(axis=2)
 
     padding_mask = jnp.arange(inputs.shape[1])[None, :] < lengths_without_padding[:, None]
     return jnp.where(padding_mask[..., None], result, 0.0)
@@ -478,25 +507,6 @@ def test_full_precision_moe_training_gradients_match_dense_reference() -> None:
     assert jnp.array_equal(host_input_grad[1, 1:], jnp.zeros((2, MODEL_DIM), dtype=host_input_grad.dtype))
 
 
-@pytest.mark.usefixtures("fake_mesh")
-def test_gated_shared_quantized_moe_decode_matches_reference() -> None:
-    module = _moe(
-        num_active_routed_experts=1,
-        num_shared_experts=1,
-        use_shared_gate=True,
-        expert_weight_spec=IntSpec(bits=8, group_size=2),
-    )
-    inputs = _sharded_tokens(jnp.arange(2 * MODEL_DIM, dtype=jnp.float32).reshape(2, 1, MODEL_DIM) / 10)
-
-    result = module(
-        inputs,
-        forward_pass_config=MLPForwardPassConfig(mode=ForwardPassMode.SINGLE_TOKEN),
-        keychain=Keychain.init(10, sharding_config=make_test_sharding_config()),
-    )
-
-    _assert_close(result=result, reference=_routed_moe_reference(module, inputs))
-
-
 @pytest.mark.parametrize("mode", MOE_MODES)
 @pytest.mark.parametrize("use_shared_gate", [False, True])
 @pytest.mark.parametrize("adapter_spec", [None, LowRankSpec(rank=2)])
@@ -511,20 +521,19 @@ def test_rotated_moe_checkpoint_preserves_outputs(
     )
     sharding_config = ShardingConfig.replicated()
     module = config.init(RandomInitializer(jnp.float32, sharding_config, key=jax.random.key(12)), 64, 32)
-    spec = HybridSpec(IntSpec(bits=8, group_size=32), adapter_spec, HadamardSpec(32))
-    module = eqx.tree_at(
-        lambda m: (m.experts.up_projection.weights, m.experts.down_projection.weights),
-        module,
-        tuple(
-            spec.compress(
-                projection.weights.decompress(),
-                key=jax.random.key(index),
-                sharding_config=sharding_config,
-                is_sharded=False,
-            )
-            for index, projection in enumerate((module.experts.up_projection, module.experts.down_projection))
-        ),
-    )
+
+    def rotate(weights: WeightMatrix) -> WeightMatrix:
+        spec = HybridSpec(FullPrecisionSpec(), None, HadamardSpec(32, IncoherenceProcessingMode.INPUT))
+        if weights.ndim == 3:
+            spec = HybridSpec(IntSpec(bits=8, group_size=32), adapter_spec, HadamardSpec(32))
+        return spec.compress(
+            weights.decompress(),
+            key=jax.random.key(0),
+            sharding_config=sharding_config,
+            is_sharded=False,
+        )
+
+    module = map_nodes_of_type(WeightMatrix, rotate, module)
     exported = module.export()
     restored = config.init(EmptyInitializer(jnp.float32, sharding_config), 64, 32).load_exported(exported)
     sequence_length = _moe_sequence_length(mode)
@@ -540,28 +549,6 @@ def test_rotated_moe_checkpoint_preserves_outputs(
             keychain=Keychain.init(14, sharding_config=sharding_config),
         )
         _assert_close(result=result, reference=reference)
-
-
-@pytest.mark.usefixtures("fake_mesh")
-def test_quantized_moe_prefill_keeps_chunked_fallback() -> None:
-    module = _moe(
-        num_active_routed_experts=1,
-        expert_weight_spec=IntSpec(bits=8, group_size=2),
-    )
-    inputs = _sharded_tokens(jnp.arange(2 * 3 * MODEL_DIM, dtype=jnp.float32).reshape(2, 3, MODEL_DIM) / 10)
-    lengths_without_padding = _sharded_lengths(jnp.array([3, 1], dtype=jnp.int32))
-
-    result = module(
-        inputs,
-        lengths_without_padding=lengths_without_padding,
-        forward_pass_config=MLPForwardPassConfig(moe_chunk_size_ratio=0.5),
-        keychain=Keychain.init(11, sharding_config=make_test_sharding_config()),
-    )
-
-    _assert_close(
-        result=result,
-        reference=_routed_moe_reference(module, inputs, lengths_without_padding=lengths_without_padding),
-    )
 
 
 @pytest.mark.usefixtures("fake_mesh")
@@ -584,3 +571,17 @@ def test_expert_sharded_full_precision_moe_prefill_keeps_chunked_fallback() -> N
         result=result,
         reference=_routed_moe_reference(module, inputs, lengths_without_padding=lengths_without_padding),
     )
+
+
+@pytest.mark.parametrize("mode", MOE_MODES)
+def test_quantized_moe_rejects_unrotated_router(mode: ForwardPassMode) -> None:
+    module = _moe(num_shared_experts=1, expert_weight_spec=IntSpec(bits=8, group_size=2))
+    message = "Uzu does not support unrotated routers within quantized models"
+    with pytest.raises(RuntimeError, match=message):
+        module.export()
+    with pytest.raises(RuntimeError, match=message):
+        module(
+            jnp.ones((2, 1, MODEL_DIM)),
+            forward_pass_config=MLPForwardPassConfig(mode=mode),
+            keychain=Keychain.init(0, sharding_config=module.sharding_config),
+        )
