@@ -1,5 +1,5 @@
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import accumulate
 
 import jax
@@ -7,6 +7,8 @@ import jax.numpy as jnp
 from einops import rearrange
 from jaxtyping import Array, DTypeLike, Float, Int, UInt, UInt32
 
+from lalamo.compressed import HybridMatrix, HybridSpec, HybridStorage, IntSpec, MLXSpec
+from lalamo.exportable import Exportable, ExportResults
 from lalamo.initializer import Initializer
 from lalamo.module import Keychain, LalamoConfig, LogicalAxis
 from lalamo.weight_matrix import EmbeddingMatrix
@@ -215,6 +217,14 @@ class NGramInjection(
     query_norm: Normalization
     conv_norm: Normalization
     conv: SeparableCausalConv
+
+    def export(self) -> ExportResults:
+        match self.ngram_embedding:
+            case HybridMatrix(spec=HybridSpec(quantization_spec=IntSpec() | MLXSpec()) as spec) as table:
+                interleaved_table = replace(table, spec=replace(spec, storage=HybridStorage.INTERLEAVED))
+                return Exportable.export(replace(self, ngram_embedding=interleaved_table))
+            case _:
+                return Exportable.export(self)
 
     def __call__(
         self,
