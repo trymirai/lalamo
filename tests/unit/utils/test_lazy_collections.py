@@ -12,6 +12,8 @@ def test_lazy_dict_reads_values_only_when_keys_are_accessed() -> None:
 
     assert len(lazy_dict) == 2
     assert set(lazy_dict) == {"a", "b"}
+    assert "a" in lazy_dict
+    assert "missing" not in lazy_dict
     assert accessed_keys == []
 
     assert lazy_dict["a"] == "A"
