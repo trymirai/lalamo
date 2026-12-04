@@ -180,7 +180,7 @@ def test_full_precision_lookup_embedding_matches_selected_row_and_feature_shardi
             sharding=make_sharding((None, None)),
         ),
     )
-    token_index = 2
+    token_index = jnp.uint32(2)
 
     result = matrix.lookup_embedding(
         token_index, keychain=Keychain.init(5, sharding_config=make_test_sharding_config())

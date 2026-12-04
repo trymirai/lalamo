@@ -432,7 +432,7 @@ def test_hybrid_embedding_lookup_rounds_once_like_decompress() -> None:
     dense = matrix.decompress()
 
     for index in (0, 5, 63):
-        row = matrix.lookup_embedding(index, keychain=keychain)
+        row = matrix.lookup_embedding(jnp.uint32(index), keychain=keychain)
         assert row.dtype == jnp.bfloat16
         assert jnp.array_equal(row, dense[:, index])
 

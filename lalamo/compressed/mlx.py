@@ -7,7 +7,7 @@ from typing import Literal, NamedTuple, Self
 import jax
 import jax.numpy as jnp
 from jax.lax import stop_gradient
-from jaxtyping import Array, DTypeLike, Float, Int, Key, UInt8
+from jaxtyping import Array, DTypeLike, Float, Key, UInt8, UInt32
 
 from lalamo.exportable import ExportResults
 from lalamo.module import Keychain, ParameterNorm, field
@@ -417,7 +417,7 @@ class MLXMatrixForTraining(MLXMatrix):
 
     def lookup_embedding(
         self,
-        row_index: int | Int[Array, "*batch"],
+        row_index: UInt32[Array, "*batch"],
         *,
         dtype: DTypeLike | None = None,
         keychain: Keychain,
@@ -558,7 +558,7 @@ class MLXMatrixForInference(MLXMatrix):
 
     def lookup_embedding(
         self,
-        row_index: int | Int[Array, "*batch"],
+        row_index: UInt32[Array, "*batch"],
         *,
         dtype: DTypeLike | None = None,
         keychain: Keychain,  # noqa: ARG002

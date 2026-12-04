@@ -5,7 +5,7 @@ from itertools import accumulate
 import jax
 import jax.numpy as jnp
 from einops import rearrange
-from jaxtyping import Array, DTypeLike, Float, Int, UInt
+from jaxtyping import Array, DTypeLike, Float, Int, UInt, UInt32
 
 from lalamo.initializer import Initializer
 from lalamo.module import Keychain, LalamoConfig, LogicalAxis
@@ -105,7 +105,7 @@ class NGramHashConfig(LalamoConfig):
     def max_product_bits(self, multiplier: int) -> int:
         return ((self.token_vocab_size - 1) * multiplier).bit_length()
 
-    def ngram_ids(self, tokens: Int[Array, " tokens"]) -> Int[Array, "tokens heads"]:
+    def ngram_ids(self, tokens: Int[Array, " tokens"]) -> UInt32[Array, "tokens heads"]:
         (num_tokens,) = tokens.shape
         limb_bits = 32 - (self.token_vocab_size - 1).bit_length()
         num_limbs = math.ceil(max(map(self.max_product_bits, self.multipliers)) / limb_bits)
@@ -138,7 +138,7 @@ class NGramHashConfig(LalamoConfig):
                 limb_bits,
                 chunk_bits,
             )
-            head_ids.append(remainders.astype(jnp.int32) + jnp.asarray(self.head_offsets[heads], dtype=jnp.int32))
+            head_ids.append(remainders + jnp.asarray(self.head_offsets[heads], dtype=jnp.uint32))
         return jnp.concatenate(head_ids, axis=-1)
 
 
@@ -236,7 +236,7 @@ class NGramInjection(
             token_ids_row: Int[Array, " suffix_tokens"],
             token_history_row: Int[Array, " context_tokens"] | None,
             length_without_padding: Int[Array, ""] | None,
-        ) -> tuple[Int[Array, "suffix_tokens heads"], Int[Array, " context_tokens"]]:
+        ) -> tuple[UInt32[Array, "suffix_tokens heads"], Int[Array, " context_tokens"]]:
             if token_history_row is None:
                 token_history_row = jnp.full((num_context_tokens,), hash_config.eos_token_id, dtype=jnp.int32)
             if length_without_padding is None:

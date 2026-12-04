@@ -11,7 +11,7 @@ from cattrs import GenConverter
 from jax import ShapeDtypeStruct
 from jax.lax import DotAlgorithmPreset, dot_general
 from jax.sharding import NamedSharding
-from jaxtyping import Array, DTypeLike, Float, Int, Key
+from jaxtyping import Array, DTypeLike, Float, Int, Key, UInt32
 
 from lalamo.exportable import Exportable, ExportResults
 from lalamo.kernels.ragged_dot import ragged_dot as ragged_dot_kernel
@@ -233,7 +233,7 @@ class EmbeddingMatrix(WeightMatrix[WeightMatrixSpecT_co]):
     @abstractmethod
     def lookup_embedding(
         self,
-        row_index: int | Int[Array, "*batch"],
+        row_index: UInt32[Array, "*batch"],
         *,
         keychain: Keychain,
         dtype: DTypeLike | None = None,
@@ -385,7 +385,7 @@ class FullPrecisionMatrix(EmbeddingMatrix[FullPrecisionSpec]):
 
     def lookup_embedding(
         self,
-        row_index: int | Int[Array, "*batch"],
+        row_index: UInt32[Array, "*batch"],
         *,
         dtype: DTypeLike | None = None,
         keychain: Keychain,  # noqa: ARG002
@@ -566,7 +566,7 @@ class ShapeDtypeMatrix(EmbeddingMatrix[ShapeDtypeSpec]):
 
     def lookup_embedding(
         self,
-        row_index: int | Int[Array, "*batch"],  # noqa: ARG002
+        row_index: UInt32[Array, "*batch"],  # noqa: ARG002
         *,
         dtype: DTypeLike | None = None,  # noqa: ARG002
         keychain: Keychain,  # noqa: ARG002

@@ -6,7 +6,7 @@ from typing import Literal
 import jax.numpy as jnp
 from jax.lax import stop_gradient
 from jax.sharding import NamedSharding
-from jaxtyping import Array, DTypeLike, Float, Int, Key, UInt8
+from jaxtyping import Array, DTypeLike, Float, Key, UInt8, UInt32
 
 from lalamo.exportable import ExportResults
 from lalamo.module import Keychain, ParameterNorm, field
@@ -610,7 +610,7 @@ class LloydMaxMatrix(EmbeddingMatrix[LloydMaxSpec]):
         dtype: DTypeLike,
         keychain: Keychain | None,
         forward_pass_config: MatmulConfig,
-        row_index: int | Int[Array, "*batch"] | None = None,
+        row_index: UInt32[Array, "*batch"] | None = None,
     ) -> Float[Array, "... cols"]: ...
 
     def export(self) -> ExportResults:
@@ -707,7 +707,7 @@ class LloydMaxMatrix(EmbeddingMatrix[LloydMaxSpec]):
 
     def lookup_embedding(
         self,
-        row_index: int | Int[Array, "*batch"],
+        row_index: UInt32[Array, "*batch"],
         *,
         dtype: DTypeLike | None = None,
         keychain: Keychain,
@@ -823,7 +823,7 @@ class LloydMaxMatrixForTraining(LloydMaxMatrix):
         dtype: DTypeLike,
         keychain: Keychain | None,
         forward_pass_config: MatmulConfig,
-        row_index: int | Int[Array, "*batch"] | None = None,
+        row_index: UInt32[Array, "*batch"] | None = None,
     ) -> Float[Array, "... cols"]:
         weights = self.master_weights
         scales = self.master_scales
@@ -924,7 +924,7 @@ class LloydMaxMatrixForInference(LloydMaxMatrix):
         dtype: DTypeLike,
         keychain: Keychain | None,  # noqa: ARG002
         forward_pass_config: MatmulConfig,  # noqa: ARG002
-        row_index: int | Int[Array, "*batch"] | None = None,
+        row_index: UInt32[Array, "*batch"] | None = None,
     ) -> Float[Array, "... cols"]:
         packed_weight_indices = self.packed_weight_indices
         packed_scales = self.packed_scales

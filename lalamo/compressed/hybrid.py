@@ -3,7 +3,7 @@ from dataclasses import dataclass, field, replace
 import jax
 import jax.numpy as jnp
 from jax.core import Tracer
-from jaxtyping import Array, DTypeLike, Float, Int, Key
+from jaxtyping import Array, DTypeLike, Float, Key, UInt32
 
 from lalamo.module import Keychain
 from lalamo.preconditioner import Preconditioner
@@ -160,7 +160,7 @@ class HybridMatrix(EmbeddingMatrix[HybridSpec]):
 
     def lookup_embedding(
         self,
-        row_index: int | Int[Array, "*batch"],
+        row_index: UInt32[Array, "*batch"],
         *,
         dtype: DTypeLike | None = None,
         keychain: Keychain,
