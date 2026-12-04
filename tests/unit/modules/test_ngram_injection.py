@@ -1,3 +1,4 @@
+from dataclasses import replace
 from itertools import accumulate, pairwise
 
 import jax
@@ -13,12 +14,15 @@ from transformers.models.qwen4_exp.modeling_qwen4_exp import (
     Qwen4ExpTextPLELayer,
 )
 
+from lalamo.compressed import HybridSpec, IntSpec
+from lalamo.initializer import RandomInitializer
 from lalamo.model_import.loaders.huggingface import load_ngram_injection
 from lalamo.module import LogicalAxis
 from lalamo.modules import StreamOpContext, TransformerForwardPassConfig
 from lalamo.modules.ngram_injection import multiply_limbs, remainder_of_limbs
 from lalamo.utils.parameter_path import ParameterPath
 from lalamo.utils.torch_interop import torch_to_jax
+from lalamo.weight_matrix import Layout
 from tests.common import assert_close
 from tests.helpers import make_test_sharding_config
 from tests.unit.modules.qwen4_exp import (
@@ -178,3 +182,19 @@ def test_decoder_layer_with_ngram_injection_matches_hf_across_chunks() -> None:
         results.append(merge_streams(result.outputs))
 
     assert_close(result=jnp.concatenate(results, axis=1), reference=torch_to_jax(torch.cat(references, dim=1)))
+
+
+def test_quantized_ngram_table_exports_interleaved_records() -> None:
+    config = make_ngram_injection_config(make_hf_config(with_ple=True), ple_layer_index=1)
+    initializer = RandomInitializer(jnp.float32, make_test_sharding_config(), key=jax.random.key(0))
+    module = config.init(initializer, make_gated_residual_config(), HIDDEN_SIZE)
+    _, row_dim = module.ngram_embedding.shape
+    spec = HybridSpec(IntSpec(4, row_dim, layout=Layout.INPUT_OUTPUT), None, None)
+    table = spec.compress(
+        module.ngram_embedding.decompress(), sharding_config=initializer.sharding_config, is_sharded=False
+    )
+    exported = replace(module, ngram_embedding=table).export()
+    assert "ngram_embedding.quantized.records" in exported.arrays
+
+    restored = config.init(make_initializer(), make_gated_residual_config(), HIDDEN_SIZE).load_exported(exported)
+    assert all(jnp.array_equal(exported.arrays[name], restored.export().arrays[name]) for name in exported.arrays)

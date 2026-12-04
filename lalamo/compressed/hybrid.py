@@ -1,13 +1,19 @@
 from dataclasses import dataclass, field, replace
+from enum import StrEnum
+from itertools import accumulate
 
+import equinox as eqx
 import jax
 import jax.numpy as jnp
+from jax import ShapeDtypeStruct
 from jax.core import Tracer
 from jaxtyping import Array, DTypeLike, Float, Int, Key
 
+from lalamo.exportable import ExportResults
 from lalamo.module import Keychain
 from lalamo.preconditioner import Preconditioner
 from lalamo.utils.dummy_array import supports_dummy_arrays
+from lalamo.utils.parameter_path import ParameterPath
 from lalamo.utils.sharding import ShardingConfig
 from lalamo.weight_matrix import (
     CompressionImplementation,
@@ -25,7 +31,27 @@ from .incoherence import HadamardSpec, IncoherenceProcessor, IncoherenceProcesso
 __all__ = [
     "HybridMatrix",
     "HybridSpec",
+    "HybridStorage",
 ]
+
+RECORD_ALIGNMENT = 4
+
+
+class HybridStorage(StrEnum):
+    SEPARATE = "separate"
+    INTERLEAVED = "interleaved"
+
+
+def _row_bytes(array: Array | ShapeDtypeStruct) -> int:
+    rows, *_ = array.shape
+    return array.size // rows * jnp.dtype(array.dtype).itemsize
+
+
+def _from_bytes(data: Array, like: ShapeDtypeStruct) -> Array:
+    itemsize = jnp.dtype(like.dtype).itemsize
+    if itemsize == 1:
+        return jax.lax.bitcast_convert_type(data, like.dtype).reshape(like.shape)
+    return jax.lax.bitcast_convert_type(data.reshape(*like.shape, itemsize), like.dtype)
 
 
 @dataclass(frozen=True)
@@ -33,6 +59,7 @@ class HybridSpec(WeightMatrixSpec):
     quantization_spec: WeightMatrixSpec
     adapter_spec: WeightMatrixSpec | None
     incoherence_spec: IncoherenceProcessorSpec | None = field(default_factory=HadamardSpec)
+    storage: HybridStorage = HybridStorage.SEPARATE
 
     @supports_dummy_arrays()
     def compress(
@@ -127,6 +154,43 @@ class HybridMatrix(EmbeddingMatrix[HybridSpec]):
     @property
     def shape(self) -> tuple[int, ...]:
         return self.quantized.shape
+
+    def export(self) -> ExportResults:
+        arrays, metadata = super().export()
+        if self.spec.storage == HybridStorage.SEPARATE:
+            return ExportResults(arrays, metadata)
+        separate = self.quantized.export().arrays
+        records = jnp.concatenate(
+            [
+                jax.lax.bitcast_convert_type(array, jnp.uint8).reshape(array.shape[0], -1)
+                for array in separate.values()
+            ],
+            axis=1,
+        )
+        padding = -records.shape[1] % RECORD_ALIGNMENT
+        unrecorded = {name: array for name, array in arrays.items() if name.removeprefix("quantized.") not in separate}
+        return ExportResults(unrecorded | {"quantized.records": jnp.pad(records, ((0, 0), (0, padding)))}, metadata)
+
+    def load_exported(
+        self,
+        exported_data: ExportResults,
+        *,
+        prefix: ParameterPath | None = None,
+    ) -> WeightMatrix:
+        if prefix is None:
+            prefix = ParameterPath()
+        if self.spec.storage == HybridStorage.SEPARATE:
+            return super().load_exported(exported_data, prefix=prefix)
+        separate = eqx.filter_eval_shape(lambda quantized: tuple(quantized.export().arrays.items()), self.quantized)
+        records = exported_data.arrays[prefix / "quantized" / "records"]
+        *fields, _padding = jnp.split(records, list(accumulate(_row_bytes(like) for _, like in separate)), axis=1)
+        arrays = {
+            prefix / "quantized" / name: _from_bytes(field, like)
+            for (name, like), field in zip(separate, fields, strict=True)
+        }
+        return super().load_exported(
+            ExportResults({**exported_data.arrays, **arrays}, exported_data.metadata), prefix=prefix
+        )
 
     @property
     def dtype(self) -> DTypeLike:

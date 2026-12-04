@@ -1,4 +1,4 @@
-from .hybrid import HybridMatrix, HybridSpec
+from .hybrid import HybridMatrix, HybridSpec, HybridStorage
 from .i3_s4 import I3S4Matrix, I3S4Spec
 from .int import IntMatrix, IntMatrixForInference, IntMatrixForTraining, IntSpec
 from .lattice import LatticeMatrix, LatticeSpec
@@ -24,6 +24,7 @@ from .quantized_spec import QuantizedSpec
 __all__ = [
     "HybridMatrix",
     "HybridSpec",
+    "HybridStorage",
     "I3S4Matrix",
     "I3S4Spec",
     "IntMatrix",
