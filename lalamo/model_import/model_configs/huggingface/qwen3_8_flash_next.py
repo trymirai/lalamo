@@ -6,6 +6,7 @@ from itertools import count, islice
 from pathlib import Path
 from typing import Literal, Self
 
+from lalamo.model_import.origins import FileSpec, Origin
 from lalamo.modules.activations import Sigmoid, SiLU
 from lalamo.modules.decoder import DecoderConfig
 from lalamo.modules.embedding import UntiedEmbeddingConfig
@@ -14,15 +15,17 @@ from lalamo.modules.mlp import DenseMLPConfig, MixtureOfExpertsConfig, SoftmaxRo
 from lalamo.modules.ngram_injection import NGramHashConfig, NGramInjectionConfig
 from lalamo.modules.normalization import NormalizationConfig, UpcastMode
 from lalamo.modules.residual import GatedResidualConfig
-from lalamo.modules.rope import UnscaledRoPEConfig
+from lalamo.modules.rope import MultimodalRoPEConfig
 from lalamo.modules.token_mixers.attention import AttentionConfig
 from lalamo.modules.token_mixers.convolutions import SeparableCausalConvConfig
 from lalamo.modules.token_mixers.deltanet import DeltaNetConfig
 from lalamo.modules.token_mixers.sparse_attention import SparseAttentionConfig, SparseAttentionIndexerConfig
 from lalamo.modules.transformer import TransformerConfig
 from lalamo.modules.transformer_layer import SublayerConfig, TransformerLayerConfig
+from lalamo.modules.vision import VisionConfig
 
 from .common import HuggingFaceLMConfig
+from .qwen3_5_vision import HFQwen35ImageProcessorConfig, HFQwen35VisionConfig
 
 __all__ = ["HFQwen38FlashNextConfig", "ngram_head_vocab_sizes", "ngram_multipliers"]
 
@@ -59,11 +62,13 @@ def ngram_head_vocab_sizes(ngram_vocab_size_base: int, num_heads: int, ple_layer
 class Qwen38FlashNextRopeParameters:
     rope_theta: float
     partial_rotary_factor: float
+    mrope_section: tuple[int, int, int] = (11, 11, 10)
+    mrope_interleaved: Literal[True] = True
 
 
 @dataclass(frozen=True)
 class HFQwen38FlashNextConfig(HuggingFaceLMConfig):
-    model_type: Literal["qwen4_exp"]
+    model_type: Literal["qwen4_exp", "qwen4_moe"]
     hidden_act: Literal["silu"]
     hidden_size: int
     num_hidden_layers: int
@@ -106,6 +111,7 @@ class HFQwen38FlashNextConfig(HuggingFaceLMConfig):
     ngram_size: int
     heads_per_ngram: int
     ngram_vocab_size_base: int
+    vision_config: HFQwen35VisionConfig
     seed: int = 1234
 
     def __post_init__(self) -> None:
@@ -143,6 +149,13 @@ class HFQwen38FlashNextConfig(HuggingFaceLMConfig):
             conv_kernel_size=(self.ple_conv_kernel_size - 1) * self.ngram_size + 1,
         )
 
+    def to_vision_config(self, origin: Origin) -> VisionConfig:
+        encoder_config = self.vision_config.to_vision_encoder_config()
+        preprocessing_config = HFQwen35ImageProcessorConfig.from_json(
+            origin.resolve_file(FileSpec("preprocessor_config.json")),
+        ).to_image_preprocessing_config(encoder_config)
+        return VisionConfig(encoder_config=encoder_config, preprocessing_config=preprocessing_config)
+
     def to_decoder_config(
         self,
         metadata_dict: Mapping[str, str],  # noqa: ARG002
@@ -154,10 +167,11 @@ class HFQwen38FlashNextConfig(HuggingFaceLMConfig):
             upcast_mode=UpcastMode.FULL_LAYER,
             subtract_mean=False,
         )
-        rope_config = UnscaledRoPEConfig(
+        rope_config = MultimodalRoPEConfig(
             base=self.rope_parameters.rope_theta,
             max_sequence_length=self.max_position_embeddings,
             head_dim=int(self.head_dim * self.rope_parameters.partial_rotary_factor),
+            frequency_pairs_per_axis=self.rope_parameters.mrope_section,
         )
         delta_net_config = DeltaNetConfig(
             in_proj_config=linear_config,

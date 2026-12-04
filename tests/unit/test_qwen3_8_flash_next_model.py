@@ -1,3 +1,4 @@
+import json
 from itertools import accumulate, pairwise
 from pathlib import Path
 
@@ -14,11 +15,13 @@ from transformers.models.qwen4_exp.modeling_qwen4_exp import (
 
 from lalamo.initializer import EmptyInitializer
 from lalamo.model_import.loaders.huggingface import load_huggingface_decoder
+from lalamo.model_import.loaders.vision import load_qwen3_5_vision_encoder
 from lalamo.model_import.model_configs import HFQwen38FlashNextConfig
 from lalamo.model_import.model_configs.huggingface.qwen3_8_flash_next import ngram_head_vocab_sizes, ngram_multipliers
-from lalamo.model_import.origins import load_safetensors_weights
+from lalamo.model_import.origins import LocalOrigin, load_safetensors_weights
 from lalamo.module import Keychain
 from lalamo.modules import Decoder, DecoderForwardPassConfig
+from lalamo.modules.vision import ImageGrid
 from lalamo.utils.sharding import ShardingConfig
 from lalamo.utils.torch_interop import torch_to_jax
 from tests.common import assert_close
@@ -36,7 +39,13 @@ def make_text_config() -> Qwen4ExpTextConfig:
         num_attention_heads=4,
         num_key_value_heads=2,
         head_dim=16,
-        rope_parameters={"rope_type": "default", "rope_theta": 10000.0, "partial_rotary_factor": 0.5},
+        rope_parameters={
+            "rope_type": "default",
+            "rope_theta": 10000.0,
+            "partial_rotary_factor": 0.5,
+            "mrope_section": [1, 1, 2],
+            "mrope_interleaved": True,
+        },
         linear_num_key_heads=2,
         linear_num_value_heads=4,
         linear_key_head_dim=8,
@@ -89,10 +98,33 @@ def hf_model() -> Qwen4ExpForConditionalGeneration:
     return randomized(Qwen4ExpForConditionalGeneration(config)).eval()
 
 
-@pytest.fixture(scope="module")
-def checkpoint_path(hf_model: Qwen4ExpForConditionalGeneration, tmp_path_factory: pytest.TempPathFactory) -> Path:
+@pytest.fixture(scope="module", params=["qwen4_exp", "qwen4_moe"])
+def checkpoint_path(
+    hf_model: Qwen4ExpForConditionalGeneration,
+    tmp_path_factory: pytest.TempPathFactory,
+    request: pytest.FixtureRequest,
+) -> Path:
     path = tmp_path_factory.mktemp("qwen3_8_flash_next")
     hf_model.save_pretrained(path)
+    config_path = path / "config.json"
+    config = json.loads(config_path.read_text())
+    if request.param == "qwen4_moe":
+        config["model_type"] = "qwen4_moe"
+        config["text_config"]["model_type"] = "qwen4_moe_text"
+        config["vision_config"]["model_type"] = "qwen4_moe_vision"
+    config_path.write_text(json.dumps(config))
+    (path / "preprocessor_config.json").write_text(
+        json.dumps(
+            {
+                "size": {"shortest_edge": 16, "longest_edge": 256},
+                "patch_size": 2,
+                "temporal_patch_size": 2,
+                "merge_size": 2,
+                "image_mean": [0.5, 0.5, 0.5],
+                "image_std": [0.5, 0.5, 0.5],
+            },
+        ),
+    )
     return path
 
 
@@ -131,6 +163,29 @@ def test_ngram_hash_constants_match_hf(ple_layer_index: int) -> None:
 
     assert ngram_multipliers(128, 3, ple_layer_index, hf_config.seed) == tuple(hf_embedding.layer_multipliers.tolist())
     assert ngram_head_vocab_sizes(1000, 4, ple_layer_index) == tuple(hf_embedding.head_vocab_sizes)
+
+
+def test_vision_encoder_matches_hf(
+    hf_model: Qwen4ExpForConditionalGeneration,
+    checkpoint_path: Path,
+) -> None:
+    config = HFQwen38FlashNextConfig.from_json(checkpoint_path / "config.json")
+    vision_config = config.to_vision_config(LocalOrigin(str(checkpoint_path)))
+    sharding_config = ShardingConfig.replicated(jax.devices("cpu")[:1])
+    encoder = vision_config.encoder_config.init(
+        EmptyInitializer(default_dtype=jnp.float32, sharding_config=sharding_config),
+    )
+    with load_safetensors_weights(checkpoint_path / "model.safetensors") as (weights, _):
+        encoder = load_qwen3_5_vision_encoder(encoder, weights)
+    patches = jax.random.normal(jax.random.key(0), (16, 24))
+    with jax.set_mesh(sharding_config.mesh):
+        result = encoder(patches, (ImageGrid(1, 4, 4),), keychain=Keychain.init(0, sharding_config=sharding_config))
+    with torch.no_grad():
+        reference = hf_model.model.visual(
+            torch.tensor(jax.device_get(patches).tolist()),
+            grid_thw=torch.tensor([[1, 4, 4]]),
+        ).pooler_output
+    assert_close(result=result.outputs, reference=torch_to_jax(reference))
 
 
 @pytest.mark.parametrize("backend", ["cpu", pytest.param("gpu", marks=pytest.mark.gpu)])

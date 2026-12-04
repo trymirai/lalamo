@@ -587,4 +587,34 @@ QWEN38 = [
 ]
 
 
-QWEN_MODELS = QWEN25_CODER + QWEN3 + QWEN35 + QWEN36 + QWEN38
+QWEN4 = [
+    LanguageModelSpec(
+        vendor="Alibaba",
+        family="Qwen4",
+        name="Qwen4-35B-A3B",
+        size="35B",
+        origin=HuggingFaceOrigin(repo="Qwen/Qwen4-35B-A3B"),
+        config_type=HFQwen38FlashNextConfig,
+        response_format=QWEN_RESPONSE_FORMAT,
+        reasoning_config=ReasoningConfig(
+            default_reasoning_effort=ReasoningEffort.HIGH,
+            field_name="reasoning_effort",
+            reasoning_effort_to_field_value=frozendict(
+                {
+                    ReasoningEffort.XHIGH: "xhigh",
+                    ReasoningEffort.HIGH: "high",
+                    ReasoningEffort.LOW: "low",
+                    ReasoningEffort.NO_REASONING: "off",
+                },
+            ),
+        ),
+        configs=ConfigMap(
+            tokenizer=FileSpec("tokenizer-compat/tokenizer.json"),
+            tokenizer_config=FileSpec("tokenizer-compat/tokenizer_config.json"),
+            chat_template=FileSpec("tokenizer-compat/chat_template.jinja"),
+        ),
+    ),
+]
+
+
+QWEN_MODELS = QWEN25_CODER + QWEN3 + QWEN35 + QWEN36 + QWEN38 + QWEN4
