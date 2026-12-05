@@ -48,7 +48,7 @@ def test_lattice_matches_torch_rows_and_exports_native_spec() -> None:
 def test_d4_lookup_rounds_once_and_survives_to_full_precision() -> None:
     matrix, expected = saved_rows()
     keychain = Keychain.init(0, sharding_config=matrix.sharding_config)
-    for index in (2, jnp.array([3, 0, 1], dtype=jnp.int32)):
+    for index in (jnp.uint32(2), jnp.array([3, 0, 1], dtype=jnp.uint32)):
         rows = matrix.lookup_embedding(index, keychain=keychain)
         np.testing.assert_allclose(rows, expected.T[np.asarray(index)], atol=2e-7, rtol=1e-6)
     bf16_rows = matrix.astype(jnp.bfloat16).lookup_embedding(index, keychain=keychain)

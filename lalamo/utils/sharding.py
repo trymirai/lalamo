@@ -6,7 +6,7 @@ from typing import TypeGuard
 import jax
 from jax import Array, ShapeDtypeStruct, typeof
 from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
-from jaxtyping import Int, Shaped
+from jaxtyping import Shaped, UInt32
 
 __all__ = [
     "LogicalAxis",
@@ -134,12 +134,12 @@ def reshard_as(array: Array, reference: Array) -> Array:
 
 def lookup_sharded_indices(
     array: Shaped[Array, "rows ..."],
-    row_index: int | Int[Array, "*batch"],
+    row_index: UInt32[Array, "*batch"],
     out_sharding: NamedSharding | None = None,
 ) -> Shaped[Array, "..."]:
     trailing = (None,) * (array.ndim - 1)
     if out_sharding is None:
-        if isinstance(row_index, int):
+        if row_index.ndim == 0:
             array_sharding = sharding_of(array)
             out_sharding = NamedSharding(array_sharding.mesh, PartitionSpec(*trailing))
         else:

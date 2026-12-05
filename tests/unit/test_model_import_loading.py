@@ -781,7 +781,7 @@ def test_load_huggingface_classifier_uses_hf_embedding_layout() -> None:
     assert isinstance(classifier.embedding, TiedEmbedding)
     assert loaded.embedding.embedding.shape == classifier.embedding.embedding.shape
     token_embedding = loaded.embedding.embedding.lookup_embedding(
-        0,
+        jnp.uint32(0),
         keychain=Keychain.init(0, sharding_config=make_test_sharding_config()),
     )
     expected_embedding = weights["model.embeddings.tok_embeddings.weight"][0].astype(token_embedding.dtype)

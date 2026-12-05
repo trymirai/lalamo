@@ -89,7 +89,7 @@ def _embed_reference(
     forward_pass_config: EmbeddingForwardPassConfig = EmbeddingForwardPassConfig(),
 ) -> Array:
     result = module.embedding_matrix.lookup_embedding(
-        token_id,
+        jnp.asarray(token_id, dtype=jnp.uint32),
         dtype=forward_pass_config.activation_dtype,
         keychain=Keychain.init(10, sharding_config=make_test_sharding_config()),
         forward_pass_config=forward_pass_config.matmul_config,

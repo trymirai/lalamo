@@ -277,7 +277,7 @@ def test_lloyd_max_biased_inference_uses_requested_forward_dtype() -> None:
     )
 
     embedding = embedding_matrix.lookup_embedding(
-        0, dtype=jnp.bfloat16, keychain=Keychain.init(18, sharding_config=make_test_sharding_config())
+        jnp.uint32(0), dtype=jnp.bfloat16, keychain=Keychain.init(18, sharding_config=make_test_sharding_config())
     )
 
     assert embedding.dtype == jnp.bfloat16
@@ -323,7 +323,7 @@ def test_lloyd_max_biased_lookup_unpacks_only_selected_bias_row(
         record_unpacked_bias_shape,
     )
 
-    matrix.lookup_embedding(0, keychain=Keychain.init(19, sharding_config=make_test_sharding_config()))
+    matrix.lookup_embedding(jnp.uint32(0), keychain=Keychain.init(19, sharding_config=make_test_sharding_config()))
 
     assert unpacked_bias_shapes == [(matrix.packed_scales.shape[-1],)]
 

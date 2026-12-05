@@ -62,7 +62,7 @@ def test_saved_matrices_load_and_run_on_multiple_devices(tmp_path: Path, vector_
         np.testing.assert_allclose(restored.dot(vector, keychain=keychain), reference @ np.asarray(vector), atol=1e-4)
         tied = replace(restored, spec=replace(restored.spec, layout=Layout.INPUT_OUTPUT))
         indices = jax.device_put(
-            np.arange(16, dtype=np.int32).reshape(8, 2) % 8,
+            np.arange(16, dtype=np.uint32).reshape(8, 2) % 8,
             config.resolve_sharding((LogicalAxis.BATCH, None)),
         )
         rows = jax.jit(lambda index: tied.lookup_embedding(index, keychain=keychain))(indices)
@@ -70,7 +70,10 @@ def test_saved_matrices_load_and_run_on_multiple_devices(tmp_path: Path, vector_
         assert sharding_of(rows).spec[0] == config.resolve_axis(LogicalAxis.BATCH)
 
         parts = (restored, replace(restored, scales=-restored.scales))
-        stack_spec = OutputStackSpec(tuple(OutputStackPart(part.shape[0], part.spec) for part in parts))
+        stack_spec = OutputStackSpec(
+            parts=tuple(OutputStackPart(part.shape[0], part.spec) for part in parts),
+            has_row_positions=False,
+        )
         stack = OutputStackMatrix(spec=stack_spec, sharding_config=config, is_sharded=True, parts=parts)
         exported = stack.export()
         assert "part_rows" not in exported.arrays

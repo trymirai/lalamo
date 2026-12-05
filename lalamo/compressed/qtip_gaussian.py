@@ -6,7 +6,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax.core import Tracer
 from jax.sharding import NamedSharding, PartitionSpec
-from jaxtyping import Array, DTypeLike, Float, Int, Key, UInt8
+from jaxtyping import Array, DTypeLike, Float, Key, UInt8, UInt32
 
 from lalamo.exportable import ExportResults
 from lalamo.initializer import RandomInitializer
@@ -179,7 +179,7 @@ class QtipGaussianMatrix(EmbeddingMatrix[QtipGaussianSpec]):
 
     def lookup_embedding(
         self,
-        row_index: int | Int[Array, "*batch"],
+        row_index: UInt32[Array, "*batch"],
         *,
         keychain: Keychain,  # noqa: ARG002
         dtype: DTypeLike | None = None,

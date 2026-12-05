@@ -1,15 +1,19 @@
 from dataclasses import dataclass, replace
 from itertools import accumulate, pairwise
-from typing import Self
+from typing import Self, cast
 
+import jax
 import jax.numpy as jnp
+import numpy as np
 from jax.core import Tracer
-from jaxtyping import Array, DTypeLike, Float, Int, Key
+from jaxtyping import Array, DTypeLike, Float, Key, UInt32
 
+from lalamo.exportable import ExportResults
 from lalamo.module import Keychain
 from lalamo.preconditioner import Preconditioner
 from lalamo.utils.dummy_array import supports_dummy_arrays
-from lalamo.utils.sharding import ShardingConfig
+from lalamo.utils.parameter_path import ParameterPath
+from lalamo.utils.sharding import ShardingConfig, lookup_sharded_indices, sharding_of
 from lalamo.weight_matrix import (
     CompressionImplementation,
     EmbeddingMatrix,
@@ -31,6 +35,7 @@ class OutputStackPart:
 @dataclass(frozen=True)
 class OutputStackSpec(WeightMatrixSpec):
     parts: tuple[OutputStackPart, ...]
+    has_row_positions: bool
 
     def __post_init__(self) -> None:
         if not self.parts or any(part.rows <= 0 for part in self.parts):
@@ -67,13 +72,27 @@ class OutputStackSpec(WeightMatrixSpec):
             )
             for (start, end), part in zip(boundaries, self.parts, strict=True)
         )
-        return OutputStackMatrix(self, sharding_config, is_sharded, parts)
+        row_positions = None
+        if self.has_row_positions:
+            row_positions = jax.device_put(
+                jnp.zeros(sum(part.rows for part in self.parts), dtype=jnp.uint32),
+                sharding_config.resolve_sharding((None,)),
+            )
+        return OutputStackMatrix(self, sharding_config, is_sharded, parts, row_positions)
 
 
 class OutputStackMatrix(EmbeddingMatrix[OutputStackSpec]):
     parts: tuple[WeightMatrix, ...]
+    # Logical row -> row in the concatenated parts.
+    row_positions: UInt32[Array, " rows"] | None = None
 
     def __check_init__(self) -> None:
+        if self.spec.has_row_positions != (self.row_positions is not None):
+            raise ValueError("Output-stack row_positions presence must match its spec")
+        if self.row_positions is not None and (
+            self.row_positions.shape != (self.shape[0],) or self.row_positions.dtype != jnp.uint32
+        ):
+            raise ValueError("Output-stack row_positions must contain one uint32 per row")
         assert tuple(OutputStackPart(part.shape[0], part.spec) for part in self.parts) == self.spec.parts
         assert all(
             part.shape[1] == self.parts[0].shape[1] and part.dtype == self.parts[0].dtype for part in self.parts
@@ -90,9 +109,25 @@ class OutputStackMatrix(EmbeddingMatrix[OutputStackSpec]):
     def astype(self, dtype: DTypeLike) -> Self:
         return replace(self, parts=tuple(part.astype(dtype) for part in self.parts))
 
+    def load_exported(self, exported_data: ExportResults, *, prefix: ParameterPath | None = None) -> Self:
+        path = (prefix or ParameterPath()) / "row_positions"
+        if self.spec.has_row_positions != (path in exported_data.arrays):
+            raise ValueError(f"{path} presence must match the output-stack spec")
+        if self.spec.has_row_positions:
+            rows = np.asarray(exported_data.arrays[path])
+            if rows.dtype != np.uint32 or not np.array_equal(np.sort(rows), np.arange(self.shape[0])):
+                raise ValueError(f"{path} must be a uint32 permutation of the stack rows")
+        return cast("Self", super().load_exported(exported_data, prefix=prefix))
+
+    def _logical_rows(self, packed: Array) -> Array:
+        if self.row_positions is None:
+            return packed
+        return lookup_sharded_indices(packed, self.row_positions, out_sharding=sharding_of(packed))
+
     def decompress(self) -> Array:
         axis = 0 if self.spec.layout == Layout.OUTPUT_INPUT else 1
-        return jnp.concatenate(tuple(part.decompress() for part in self.parts), axis=axis)
+        packed = jnp.concatenate(tuple(part.decompress() for part in self.parts), axis=axis)
+        return self._logical_rows(packed.swapaxes(0, axis)).swapaxes(0, axis)
 
     def to_full_precision(self) -> FullPrecisionMatrix:
         return FullPrecisionSpec(layout=self.spec.layout).compress(
@@ -101,7 +136,7 @@ class OutputStackMatrix(EmbeddingMatrix[OutputStackSpec]):
 
     def lookup_embedding(
         self,
-        row_index: int | Int[Array, "*batch"],
+        row_index: UInt32[Array, "*batch"],
         *,
         keychain: Keychain,
         dtype: DTypeLike | None = None,
@@ -109,7 +144,8 @@ class OutputStackMatrix(EmbeddingMatrix[OutputStackSpec]):
     ) -> Float[Array, "*batch out_channels"]:
         if self.spec.layout != Layout.INPUT_OUTPUT:
             raise ValueError("Embedding lookup requires input-output layout")
-        row_index = jnp.asarray(row_index)
+        if self.row_positions is not None:
+            row_index = lookup_sharded_indices(self.row_positions, row_index)
         result = None
         boundaries = pairwise(accumulate((part.shape[0] for part in self.parts), initial=0))
         for (start, end), part in zip(boundaries, self.parts, strict=True):
@@ -117,7 +153,7 @@ class OutputStackMatrix(EmbeddingMatrix[OutputStackSpec]):
                 raise TypeError(f"Cannot look rows up in a {type(part).__name__}")
             # Every part is read at a clipped index; a row keeps the read of the last part that starts at or before it.
             rows = part.lookup_embedding(
-                jnp.clip(row_index - start, 0, end - start - 1),
+                jnp.clip(row_index, start, end - 1) - start,
                 keychain=keychain,
                 dtype=dtype,
                 forward_pass_config=forward_pass_config,
@@ -134,8 +170,12 @@ class OutputStackMatrix(EmbeddingMatrix[OutputStackSpec]):
         forward_pass_config: MatmulConfig = MatmulConfig(),
         transposed: bool = False,
     ) -> Array:
-        assert not transposed, "Output stacks are fused projections, never tied embeddings"
-        assert self.spec.layout == Layout.OUTPUT_INPUT, "A stack of table rows is looked up, not multiplied"
-        return jnp.concatenate(
-            tuple(part.dot(vector, keychain=keychain, forward_pass_config=forward_pass_config) for part in self.parts)
+        if transposed != (self.spec.layout == Layout.INPUT_OUTPUT):
+            raise ValueError("Output-stack dot requires the stacked rows to be the output dimension")
+        packed = jnp.concatenate(
+            tuple(
+                part.dot(vector, keychain=keychain, forward_pass_config=forward_pass_config, transposed=transposed)
+                for part in self.parts
+            )
         )
+        return self._logical_rows(packed)
