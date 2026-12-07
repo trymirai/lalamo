@@ -7,11 +7,11 @@ import jax.numpy as jnp
 from einops import rearrange
 from jaxtyping import Array, DTypeLike, Float, Int, UInt, UInt32
 
-from lalamo.compressed import HybridMatrix, HybridSpec, HybridStorage, IntSpec, MLXSpec
+from lalamo.compressed import HybridMatrix, InterleavedRowsMatrix, IntMatrix, MLXMatrix
 from lalamo.exportable import Exportable, ExportResults
 from lalamo.initializer import Initializer
 from lalamo.module import Keychain, LalamoConfig, LogicalAxis
-from lalamo.weight_matrix import EmbeddingMatrix
+from lalamo.weight_matrix import EmbeddingMatrix, FullPrecisionMatrix
 
 from .linear import Linear, LinearConfig
 from .normalization import Normalization, NormalizationConfig
@@ -29,6 +29,21 @@ __all__ = [
     "multiply_limbs",
     "remainder_of_limbs",
 ]
+
+
+# N-gram tables are always exported as interleaved rows, so uzu can read a row in one go. The returned
+# `HybridMatrix` is interleaved too: its `quantized` is an `InterleavedRowsMatrix`.
+def _ngram_table_for_export(table: EmbeddingMatrix) -> InterleavedRowsMatrix | HybridMatrix:
+    match table:
+        case InterleavedRowsMatrix() | HybridMatrix(quantized=InterleavedRowsMatrix()):
+            return table
+        case HybridMatrix(adapter=None, quantized=IntMatrix() | MLXMatrix() as quantized):
+            interleaved = InterleavedRowsMatrix.of(quantized)
+            return replace(table, spec=replace(table.spec, quantization_spec=interleaved.spec), quantized=interleaved)
+        case IntMatrix() | MLXMatrix() | FullPrecisionMatrix():
+            return InterleavedRowsMatrix.of(table)
+        case _:
+            raise TypeError(f"Cannot export {type(table).__name__} with spec {table.spec} as interleaved n-gram rows")
 
 
 def multiply_limbs(
@@ -219,12 +234,7 @@ class NGramInjection(
     conv: SeparableCausalConv
 
     def export(self) -> ExportResults:
-        match self.ngram_embedding:
-            case HybridMatrix(spec=HybridSpec(quantization_spec=IntSpec() | MLXSpec()) as spec) as table:
-                interleaved_table = replace(table, spec=replace(spec, storage=HybridStorage.INTERLEAVED))
-                return Exportable.export(replace(self, ngram_embedding=interleaved_table))
-            case _:
-                return Exportable.export(self)
+        return Exportable.export(replace(self, ngram_embedding=_ngram_table_for_export(self.ngram_embedding)))
 
     def __call__(
         self,

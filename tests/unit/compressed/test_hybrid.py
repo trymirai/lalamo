@@ -1,4 +1,4 @@
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from math import prod
 
 import jax
@@ -6,14 +6,13 @@ import jax.numpy as jnp
 import pytest
 from jaxtyping import Array, Float, Int, Key
 
-from lalamo.compressed.hybrid import HybridMatrix, HybridSpec, HybridStorage
+from lalamo.compressed.hybrid import HybridMatrix, HybridSpec
 from lalamo.compressed.incoherence import (
     HadamardProcessor,
     HadamardSpec,
     IncoherenceProcessingMode,
     KroneckerSpec,
 )
-from lalamo.compressed.int import IntSpec
 from lalamo.compressed.lattice import LatticeSpec
 from lalamo.compressed.low_rank import LowRankSpec
 from lalamo.compressed.mlx import MLXSpec
@@ -451,20 +450,3 @@ def test_hybrid_embedding_lookup_rounds_once_like_decompress() -> None:
 def test_load_only_specs_refuse_to_fit(spec: WeightMatrixSpec) -> None:
     with pytest.raises(NotImplementedError, match="not fitted"):
         spec.compress(_weights(), key=jax.random.key(0), sharding_config=make_test_sharding_config())
-
-
-def test_hybrid_interleaved_storage_round_trip() -> None:
-    config = make_test_sharding_config()
-    spec = HybridSpec(
-        IntSpec(4, 64, layout=Layout.INPUT_OUTPUT), None, HadamardSpec(32, IncoherenceProcessingMode.OUTPUT)
-    )
-    split = spec.compress(
-        _weights(128, 40).astype(jnp.bfloat16), key=jax.random.key(0), sharding_config=config, is_sharded=False
-    )
-    packed = replace(split, spec=replace(spec, storage=HybridStorage.INTERLEAVED))
-    exported = packed.export()
-    assert exported.arrays["quantized.records"].shape == (40, 72)
-
-    restored = replace(packed.load_exported(exported), spec=spec).export()
-    reference = split.export()
-    assert all(jnp.array_equal(reference.arrays[name], restored.arrays[name]) for name in reference.arrays)
