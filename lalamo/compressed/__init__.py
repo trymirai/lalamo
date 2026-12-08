@@ -21,6 +21,7 @@ from .mlx import MLXMatrix, MLXMatrixForInference, MLXMatrixForTraining, MLXSpec
 from .output_stack import OutputStackMatrix, OutputStackPart, OutputStackSpec
 from .qtip_gaussian import QtipGaussianMatrix, QtipGaussianSpec, TrellisCodebook
 from .quantized_spec import QuantizedSpec
+from .tail_biting_trellis import TailBitingTrellisMatrix, TailBitingTrellisSpec
 
 __all__ = [
     "HybridMatrix",
@@ -56,5 +57,7 @@ __all__ = [
     "QtipGaussianMatrix",
     "QtipGaussianSpec",
     "QuantizedSpec",
+    "TailBitingTrellisMatrix",
+    "TailBitingTrellisSpec",
     "TrellisCodebook",
 ]
