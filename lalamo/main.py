@@ -32,7 +32,6 @@ from typer import Argument, Exit, Option, Typer
 from lalamo.audio.utils import play_mono_audio
 from lalamo.commands import (
     ConversionCallbacks,
-    DType,
     PullCallbacks,
     _suggest_similar_models,
 )
@@ -48,6 +47,7 @@ from lalamo.models import ClassifierModel, GenerationConfig, LanguageModel, TTSM
 from lalamo.models.chat_codec import Message, UserMessage
 from lalamo.models.tts_codec import TTSMessage
 from lalamo.module import Keychain
+from lalamo.utils.dtype import DType
 from lalamo.utils.sharding import ShardingConfig
 
 SCRIPT_NAME = Path(sys.argv[0]).name

@@ -1,3 +1,5 @@
+from collections.abc import Callable
+from dataclasses import replace
 from itertools import accumulate, pairwise
 
 import jax
@@ -13,12 +15,16 @@ from transformers.models.qwen4_exp.modeling_qwen4_exp import (
     Qwen4ExpTextPLELayer,
 )
 
+from lalamo.compressed import HybridSpec, IntSpec, MLXSpec
+from lalamo.compressed.incoherence import HadamardSpec, IncoherenceProcessingMode
+from lalamo.initializer import RandomInitializer
 from lalamo.model_import.loaders.huggingface import load_ngram_injection
 from lalamo.module import LogicalAxis
 from lalamo.modules import StreamOpContext, TransformerForwardPassConfig
-from lalamo.modules.ngram_injection import multiply_limbs, remainder_of_limbs
+from lalamo.modules.ngram_injection import _ngram_table_for_export, multiply_limbs, remainder_of_limbs
 from lalamo.utils.parameter_path import ParameterPath
 from lalamo.utils.torch_interop import torch_to_jax
+from lalamo.weight_matrix import Layout
 from tests.common import assert_close
 from tests.helpers import make_test_sharding_config
 from tests.unit.modules.qwen4_exp import (
@@ -178,3 +184,59 @@ def test_decoder_layer_with_ngram_injection_matches_hf_across_chunks() -> None:
         results.append(merge_streams(result.outputs))
 
     assert_close(result=jnp.concatenate(results, axis=1), reference=torch_to_jax(torch.cat(references, dim=1)))
+
+
+@pytest.mark.parametrize(
+    ("table_spec", "records_path"),
+    [
+        (None, "ngram_embedding.records"),
+        (
+            lambda row_dim: HybridSpec(IntSpec(4, row_dim, layout=Layout.INPUT_OUTPUT), None, None),
+            "ngram_embedding.quantized.records",
+        ),
+        (lambda row_dim: MLXSpec(4, row_dim, layout=Layout.INPUT_OUTPUT), "ngram_embedding.records"),
+    ],
+    ids=["full_precision", "hybrid_int", "mlx"],
+)
+def test_ngram_table_exports_as_records(
+    table_spec: Callable[[int], HybridSpec | MLXSpec] | None,
+    records_path: str,
+) -> None:
+    config = make_ngram_injection_config(make_hf_config(with_ple=True), ple_layer_index=1)
+    initializer = RandomInitializer(jnp.float32, make_test_sharding_config(), key=jax.random.key(0))
+    module = config.init(initializer, make_gated_residual_config(), HIDDEN_SIZE)
+    if table_spec is not None:
+        _, row_dim = module.ngram_embedding.shape
+        table = table_spec(row_dim).compress(
+            module.ngram_embedding.decompress(),
+            sharding_config=initializer.sharding_config,
+            is_sharded=False,
+        )
+        module = replace(module, ngram_embedding=table)
+
+    exported = module.export()
+    assert [name for name in exported.arrays if name.startswith("ngram_embedding.")] == [records_path]
+
+    restored = config.init(make_initializer(), make_gated_residual_config(), HIDDEN_SIZE).load_exported(exported)
+    assert all(jnp.array_equal(exported.arrays[name], restored.export().arrays[name]) for name in exported.arrays)
+
+
+@pytest.mark.usefixtures("fake_mesh")
+def test_hybrid_ngram_table_keeps_incoherence_signs_outside_records() -> None:
+    hybrid_spec = HybridSpec(
+        IntSpec(4, 64, layout=Layout.INPUT_OUTPUT),
+        None,
+        HadamardSpec(32, IncoherenceProcessingMode.OUTPUT),
+    )
+    hybrid = hybrid_spec.compress(
+        jax.random.normal(jax.random.key(0), (128, 40), jnp.bfloat16),
+        key=jax.random.key(1),
+        sharding_config=make_test_sharding_config(),
+        is_sharded=False,
+    )
+    exported_table = _ngram_table_for_export(hybrid)
+
+    exported = exported_table.export()
+    assert set(exported.arrays) == {"quantized.records", "incoherence_signs.output_signs"}
+    assert jnp.array_equal(exported_table.decompress(), hybrid.decompress())
+    assert jnp.array_equal(exported_table.load_exported(exported).decompress(), hybrid.decompress())

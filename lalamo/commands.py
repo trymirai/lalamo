@@ -2,10 +2,8 @@ import shutil
 import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
-from enum import Enum
 from pathlib import Path
 
-import jax.numpy as jnp
 import requests
 import thefuzz.fuzz
 import thefuzz.process
@@ -26,6 +24,7 @@ from lalamo.model_import.loaders.dflash_loader import load_hf_dflash_draft_model
 from lalamo.model_import.loaders.weaver_loader import load_weaver
 from lalamo.model_import.remote_registry import RegistryModel, RegistryModelFile
 from lalamo.modules import DFlashSpeculator, DFlashSpeculatorConfig
+from lalamo.utils.dtype import DType
 from lalamo.utils.sharding import ShardingConfig
 
 
@@ -116,12 +115,6 @@ def pull(
     callbacks.finished()
 
 
-class DType(Enum):
-    FLOAT32 = "float32"
-    FLOAT16 = "float16"
-    BFLOAT16 = "bfloat16"
-
-
 @dataclass
 class ConversionCallbacks:
     model_spec: ModelSpec
@@ -192,7 +185,7 @@ def convert(
     imported_model = import_model(
         model_spec,
         sharding_config=ShardingConfig.replicated(),
-        dtype=jnp.dtype(effective_dtype.value),
+        dtype=effective_dtype.jax_dtype,
         progress_callback=progress_callback,
     )
     callbacks.saving_model()
@@ -210,7 +203,7 @@ def convert_speculator(
     confidence_head_repo_id: str | None = None,
 ) -> None:
     sharding_config = ShardingConfig.replicated()
-    effective_dtype = jnp.dtype((dtype or DType.BFLOAT16).value)
+    effective_dtype = (dtype or DType.BFLOAT16).jax_dtype
 
     dflash_path = Path(snapshot_download(dflash_repo_id, allow_patterns=["config.json", "*.safetensors"]))
     draft_model = load_hf_dflash_draft_model(

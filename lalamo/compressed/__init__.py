@@ -1,6 +1,7 @@
 from .hybrid import HybridMatrix, HybridSpec
 from .i3_s4 import I3S4Matrix, I3S4Spec
 from .int import IntMatrix, IntMatrixForInference, IntMatrixForTraining, IntSpec
+from .interleaved_rows import InterleavedRowsMatrix, InterleavedRowsSpec
 from .lattice import LatticeMatrix, LatticeSpec
 from .lloyd_max import (
     LloydMaxMatrix,
@@ -30,6 +31,8 @@ __all__ = [
     "IntMatrixForInference",
     "IntMatrixForTraining",
     "IntSpec",
+    "InterleavedRowsMatrix",
+    "InterleavedRowsSpec",
     "LatticeMatrix",
     "LatticeSpec",
     "LloydMaxMatrix",

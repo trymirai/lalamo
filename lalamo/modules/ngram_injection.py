@@ -1,5 +1,5 @@
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import accumulate
 
 import jax
@@ -7,9 +7,11 @@ import jax.numpy as jnp
 from einops import rearrange
 from jaxtyping import Array, DTypeLike, Float, Int, UInt, UInt32
 
+from lalamo.compressed import HybridMatrix, InterleavedRowsMatrix, IntMatrix, MLXMatrix
+from lalamo.exportable import Exportable, ExportResults
 from lalamo.initializer import Initializer
 from lalamo.module import Keychain, LalamoConfig, LogicalAxis
-from lalamo.weight_matrix import EmbeddingMatrix
+from lalamo.weight_matrix import EmbeddingMatrix, FullPrecisionMatrix
 
 from .linear import Linear, LinearConfig
 from .normalization import Normalization, NormalizationConfig
@@ -27,6 +29,21 @@ __all__ = [
     "multiply_limbs",
     "remainder_of_limbs",
 ]
+
+
+# N-gram tables are always exported as interleaved rows, so uzu can read a row in one go. The returned
+# `HybridMatrix` is interleaved too: its `quantized` is an `InterleavedRowsMatrix`.
+def _ngram_table_for_export(table: EmbeddingMatrix) -> InterleavedRowsMatrix | HybridMatrix:
+    match table:
+        case InterleavedRowsMatrix() | HybridMatrix(quantized=InterleavedRowsMatrix()):
+            return table
+        case HybridMatrix(adapter=None, quantized=IntMatrix() | MLXMatrix() as quantized):
+            interleaved = InterleavedRowsMatrix.of(quantized)
+            return replace(table, spec=replace(table.spec, quantization_spec=interleaved.spec), quantized=interleaved)
+        case IntMatrix() | MLXMatrix() | FullPrecisionMatrix():
+            return InterleavedRowsMatrix.of(table)
+        case _:
+            raise TypeError(f"Cannot export {type(table).__name__} with spec {table.spec} as interleaved n-gram rows")
 
 
 def multiply_limbs(
@@ -215,6 +232,9 @@ class NGramInjection(
     query_norm: Normalization
     conv_norm: Normalization
     conv: SeparableCausalConv
+
+    def export(self) -> ExportResults:
+        return Exportable.export(replace(self, ngram_embedding=_ngram_table_for_export(self.ngram_embedding)))
 
     def __call__(
         self,

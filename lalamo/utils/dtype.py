@@ -1,7 +1,10 @@
+from enum import Enum
+
 import jax.numpy as jnp
 from jaxtyping import Array, DTypeLike
 
 __all__ = [
+    "DType",
     "cast_if_float",
     "dtype_to_str",
     "str_to_dtype",
@@ -47,3 +50,17 @@ def str_to_dtype(dtype_str: str) -> jnp.dtype:
 
 def cast_if_float(array: Array, dtype: DTypeLike) -> Array:
     return array.astype(dtype) if jnp.issubdtype(array.dtype, jnp.floating) else array
+
+
+class DType(Enum):
+    FLOAT32 = "float32"
+    FLOAT16 = "float16"
+    BFLOAT16 = "bfloat16"
+
+    @classmethod
+    def of(cls, dtype: DTypeLike) -> "DType":
+        return cls(dtype_to_str(dtype))
+
+    @property
+    def jax_dtype(self) -> jnp.dtype:
+        return jnp.dtype(self.value)
