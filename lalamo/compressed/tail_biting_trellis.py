@@ -1,7 +1,7 @@
 # Each 16 x 16 tile is coded as one tail-biting trellis path (the encoder searches it with a beam); a weight is the
 # path's centered integer code times the matrix's code_scale and its row scale, with Hadamard rotations on both sides.
 from dataclasses import dataclass, replace
-from math import prod
+from math import isfinite, prod
 from typing import NamedTuple, Self, cast
 
 import jax.numpy as jnp
@@ -17,7 +17,7 @@ from lalamo.preconditioner import Preconditioner
 from lalamo.utils.dtype import dtype_to_str, str_to_dtype
 from lalamo.utils.dummy_array import supports_dummy_arrays
 from lalamo.utils.parameter_path import ParameterPath
-from lalamo.utils.sharding import ShardingConfig, sharding_of
+from lalamo.utils.sharding import ShardingConfig, sharding_of, with_sharding
 from lalamo.weight_matrix import (
     CompressionImplementation,
     FullPrecisionMatrix,
@@ -67,9 +67,11 @@ CODES = {
 
 def _check_blocks(spec: "TailBitingTrellisSpec", rows: int, columns: int) -> None:
     # The block sizes follow from the shape, so a different block is a different rotation, not a different layout.
-    assert rows % 128 == 0 and columns % 128 == 0, f"{rows} x {columns} matrix must be multiples of 128"
+    assert rows > 0 and columns > 0 and rows % 128 == 0 and columns % 128 == 0, (
+        f"{rows} x {columns} matrix must be positive multiples of 128"
+    )
     assert spec.input_hadamard_block == min(4096, columns & -columns), f"{spec} for {columns} columns"
-    assert spec.output_hadamard_block == min(128, rows & -rows), f"{spec} for {rows} rows"
+    assert spec.output_hadamard_block == 128, f"{spec} for {rows} rows"
 
 
 @dataclass(frozen=True)
@@ -85,7 +87,7 @@ class TailBitingTrellisSpec(WeightMatrixSpec):
     def __post_init__(self) -> None:
         assert len(self.bits_per_weight) == len(self.code_scales) > 0, f"{self}: one code and one scale per matrix"
         assert all(bits in CODES for bits in self.bits_per_weight), f"{self.bits_per_weight} not in {tuple(CODES)}"
-        assert all(scale > 0 for scale in self.code_scales), self.code_scales
+        assert all(isfinite(scale) and scale > 0 for scale in self.code_scales), self.code_scales
 
     @supports_dummy_arrays()
     def compress(
@@ -129,8 +131,11 @@ def _reshape_tail(values: Array, leading: int, tail: tuple[int, ...]) -> Array:
 
 
 def _per_code(code_indices: UInt8[Array, "*matrices"], values: np.ndarray) -> Array:
-    # values[code_indices] as a select rather than a gather, so a stack sharded over experts stays sharded.
-    return jnp.select([code_indices == index for index in range(len(CODES))], list(values), values[0])
+    # values[code_indices] as a where chain rather than a gather or jnp.select, so sharded vmap over experts works.
+    result = jnp.full(code_indices.shape, values[0], dtype=values.dtype)
+    for index in range(1, len(CODES)):
+        result = jnp.where(code_indices == index, values[index], result)
+    return result
 
 
 def decode_tiles(
@@ -177,9 +182,10 @@ def decode_tiles(
     fine4 = (word(coarse_words + (step >> 1)) >> (4 * (step & 1))) & np.uint32(0x0F0F0F0F)
     group = coarse_words + 3 * (step >> 3)
     u0, u1, u2 = word(group), word(group + 1), word(group + 2)
-    fine3 = jnp.select(
-        [(step & 7) == lane for lane in range(7)],
-        [
+    fine3 = ((u1 >> 7) & np.uint32(0x01010101)) | ((u2 >> 5) & np.uint32(0x06060606))
+    lane = step & 7
+    for index, value in enumerate(
+        (
             u0,
             u0 >> 3,
             u1,
@@ -187,10 +193,11 @@ def decode_tiles(
             u2,
             u2 >> 3,
             ((u0 >> 6) & np.uint32(0x03030303)) | ((u1 >> 4) & np.uint32(0x04040404)),
-        ],
-        ((u1 >> 7) & np.uint32(0x01010101)) | ((u2 >> 5) & np.uint32(0x06060606)),
-    ) & np.uint32(0x07070707)
-    fine = jnp.select([fine_bits == 2, fine_bits == 3], [fine2, fine3], fine4)
+        )
+    ):
+        fine3 = jnp.where(lane == index, value, fine3)
+    fine3 = fine3 & np.uint32(0x07070707)
+    fine = jnp.where(fine_bits == 2, fine2, jnp.where(fine_bits == 3, fine3, fine4))
     split = coarse_scale * coarse + fine_scale * fine
 
     value_words = jnp.where(fine_bits == 0, syav, split)
@@ -256,7 +263,9 @@ class TailBitingTrellisMatrix(WeightMatrix[TailBitingTrellisSpec]):
         weights = _hadamard(self.rotated_weights(), self.spec.input_hadamard_block)
         weights = weights * _signs(self.input_signs)[..., None, :]
         weights = _hadamard(weights.swapaxes(-1, -2), self.spec.output_hadamard_block).swapaxes(-1, -2)
-        return (weights * _signs(self.output_signs)[..., :, None]).astype(self.dtype)
+        weights = (weights * _signs(self.output_signs)[..., :, None]).astype(self.dtype)
+        axes = Layout.OUTPUT_INPUT.weight_partition(self.ndim - 2, is_sharded=self.is_sharded)
+        return with_sharding(weights, self._resolve_sharding(axes))
 
     def to_full_precision(self) -> FullPrecisionMatrix:
         return FullPrecisionSpec(Layout.OUTPUT_INPUT).compress(
@@ -274,9 +283,7 @@ class TailBitingTrellisMatrix(WeightMatrix[TailBitingTrellisSpec]):
         # W x = output_signs * H_out(W~ H_in(input_signs * x)).
         self._raise_if_batched()
         if transposed:
-            raise NotImplementedError(
-                "A tail-biting trellis matrix multiplies row by row, so its rows are the output channels"
-            )
+            raise ValueError("A tail-biting trellis matrix multiplies row by row, so its rows are the output channels")
         rotated = _hadamard(vector.astype(jnp.float32) * _signs(self.input_signs), self.spec.input_hadamard_block)
         outputs = jnp.matmul(self.rotated_weights(), rotated, precision=forward_pass_config.precision)
         return (_hadamard(outputs, self.spec.output_hadamard_block) * _signs(self.output_signs)).astype(vector.dtype)
@@ -301,6 +308,8 @@ class TailBitingTrellisMatrix(WeightMatrix[TailBitingTrellisSpec]):
             prefix = ParameterPath()
         saved_dtype = exported_data.metadata[prefix / "dtype"]
         assert isinstance(saved_dtype, str)
+        dtype = str_to_dtype(saved_dtype)
+        assert jnp.issubdtype(dtype, jnp.floating)
         *matrices, tiles, words = self.codes.shape
         saved = np.asarray(exported_data.arrays[prefix / "codes"])
         assert saved.ndim == 1 and saved.dtype == np.uint32, f"{saved.shape} {saved.dtype} saved codes"
@@ -320,7 +329,7 @@ class TailBitingTrellisMatrix(WeightMatrix[TailBitingTrellisSpec]):
         arrays[prefix / "codes"] = jnp.asarray(padded.reshape(self.codes.shape))
         arrays[prefix / "code_indices"] = jnp.asarray(code_indices, jnp.uint8).reshape(matrices)
         arrays[prefix / "code_scales"] = jnp.asarray(self.spec.code_scales, jnp.float32).reshape(matrices)
-        template = replace(self, dtype_=str_to_dtype(saved_dtype))
+        template = replace(self, dtype_=dtype) if self.row_scales.weak_type else self
         return cast(
             "Self", WeightMatrix.load_exported(template, ExportResults(arrays, exported_data.metadata), prefix=prefix)
         )
