@@ -168,8 +168,8 @@ def decode_tiles(
     state = joined >> (32 - window_bits)
 
     phase = (step & 3).astype(jnp.int32)
-    syav = state * jnp.asarray((0x229C08B7, 0x1721C301, 0x1CBE79B1, 0xEF93FDED), dtype=jnp.uint32)[phase]
-    syav = (syav & np.uint32(0x87878787)) * 0x11 + syav
+    hashed = state * jnp.asarray((0x229C08B7, 0x1721C301, 0x1CBE79B1, 0xEF93FDED), dtype=jnp.uint32)[phase]
+    hashed = (hashed & np.uint32(0x87878787)) * 0x11 + hashed
 
     nibbles = state * jnp.asarray((0xA4B0A0D3, 0x56A38BFB, 0x67BC822D, 0xED744423), dtype=jnp.uint32)[phase]
     coarse = (nibbles & np.uint32(0x0F0F0F0F)) + ((nibbles >> 4) & np.uint32(0x0F0F0F0F))
@@ -190,7 +190,7 @@ def decode_tiles(
     fine = jnp.where(fine_bits == 2, fine2, jnp.where(fine_bits == 3, fine3, fine4))
     split = coarse_scale * coarse + fine_scale * fine
 
-    value_words = jnp.where(fine_bits == 0, syav, split)
+    value_words = jnp.where(fine_bits == 0, hashed, split)
     values = (value_words[..., None] >> jnp.asarray([0, 8, 16, 24], dtype=jnp.uint32)) & 0xFF
     return _reshape_tail(values, codes.ndim - 1, (STEPS * 4,)).astype(jnp.uint8)
 
