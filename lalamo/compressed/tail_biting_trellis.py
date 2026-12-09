@@ -183,19 +183,9 @@ def decode_tiles(
     group = coarse_words + 3 * (step >> 3)
     u0, u1, u2 = word(group), word(group + 1), word(group + 2)
     fine3 = ((u1 >> 7) & np.uint32(0x01010101)) | ((u2 >> 5) & np.uint32(0x06060606))
-    lane = step & 7
-    for index, value in enumerate(
-        (
-            u0,
-            u0 >> 3,
-            u1,
-            u1 >> 3,
-            u2,
-            u2 >> 3,
-            ((u0 >> 6) & np.uint32(0x03030303)) | ((u1 >> 4) & np.uint32(0x04040404)),
-        )
-    ):
-        fine3 = jnp.where(lane == index, value, fine3)
+    lane6 = ((u0 >> 6) & np.uint32(0x03030303)) | ((u1 >> 4) & np.uint32(0x04040404))
+    for index, value in enumerate((u0, u0 >> 3, u1, u1 >> 3, u2, u2 >> 3, lane6)):
+        fine3 = jnp.where((step & 7) == index, value, fine3)
     fine3 = fine3 & np.uint32(0x07070707)
     fine = jnp.where(fine_bits == 2, fine2, jnp.where(fine_bits == 3, fine3, fine4))
     split = coarse_scale * coarse + fine_scale * fine

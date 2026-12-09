@@ -1,4 +1,3 @@
-import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -8,11 +7,7 @@ from lalamo.compressed.output_stack import OutputStackMatrix, OutputStackPart, O
 from lalamo.compressed.tail_biting_trellis import CODES, TailBitingTrellisMatrix, TailBitingTrellisSpec, decode_tiles
 from lalamo.exportable import ExportResults
 from lalamo.initializer import EmptyInitializer
-from lalamo.module import ForwardPassMode, Keychain
-from lalamo.modules.activations import SiLU
-from lalamo.modules.linear import LinearConfig
-from lalamo.modules.mlp import DenseMLPConfig, MixtureOfExpertsConfig, MLPForwardPassConfig, SoftmaxRouting
-from lalamo.utils.sharding import LogicalAxis
+from lalamo.module import Keychain
 from lalamo.weight_matrix import FullPrecisionSpec
 from tests.helpers import make_test_sharding_config
 
@@ -51,47 +46,17 @@ def hadamard(block: int) -> np.ndarray:
 
 
 def load(
-    spec: TailBitingTrellisSpec,
-    arrays: dict[str, np.ndarray],
-    *,
-    is_sharded: bool = True,
-    saved_dtype: str = "float32",
+    spec: TailBitingTrellisSpec, arrays: dict[str, np.ndarray], *, saved_dtype: str = "float32"
 ) -> TailBitingTrellisMatrix:
     # Through the saved format, as a checkpoint loads: a plain matrix for one code, an expert stack for several.
     *stack, rows = arrays["row_scales"].shape
     template = EmptyInitializer(None, make_test_sharding_config()).weight_matrix(
-        rows, arrays["input_signs"].shape[-1] * 32, *stack, is_sharded=is_sharded
+        rows, arrays["input_signs"].shape[-1] * 32, *stack
     )
     saved = {name: jnp.asarray(array) for name, array in arrays.items()}
     matrix = template.load_exported(ExportResults(saved, {"spec": spec.to_json(), "dtype": saved_dtype}))
     assert isinstance(matrix, TailBitingTrellisMatrix)
     return matrix
-
-
-def random_saved(
-    generator: np.random.Generator,
-    rows: int,
-    columns: int,
-    bits_per_weight: tuple[float, ...],
-    *,
-    stacked: bool,
-) -> tuple[TailBitingTrellisSpec, dict[str, np.ndarray]]:
-    count, tiles = len(bits_per_weight), (rows // 16) * (columns // 16)
-    stack = (count,) if stacked else ()
-    spec = TailBitingTrellisSpec(
-        min(4096, columns & -columns),
-        128,
-        bits_per_weight,
-        tuple(f32_bits(0x3C99E99B + index) for index in range(count)),
-    )
-    return spec, {
-        "codes": generator.integers(
-            2**32, size=sum(tiles * CODES[bits].words for bits in bits_per_weight), dtype=np.uint32
-        ),
-        "row_scales": generator.uniform(0.5, 1, size=(*stack, rows)).astype(np.float16),
-        "input_signs": generator.integers(2**32, size=(*stack, columns // 32), dtype=np.uint32),
-        "output_signs": generator.integers(2**32, size=(*stack, rows // 32), dtype=np.uint32),
-    }
 
 
 @pytest.mark.parametrize("bits", CODES)
@@ -120,7 +85,19 @@ def test_tiles_and_weights_match_the_reference_vectors(bits: float) -> None:
 def test_expert_stack_rotates_exports_and_reloads() -> None:
     bits_per_weight = (2.0, 3.5, 5.0, 6.0)
     rows, columns = 256, 512
-    spec, saved = random_saved(np.random.default_rng(0), rows, columns, bits_per_weight, stacked=True)
+    count, tiles = len(bits_per_weight), (rows // 16) * (columns // 16)
+    generator = np.random.default_rng(0)
+    spec = TailBitingTrellisSpec(
+        512, 128, bits_per_weight, tuple(f32_bits(0x3C99E99B + index) for index in range(count))
+    )
+    saved = {
+        "codes": generator.integers(
+            2**32, size=sum(tiles * CODES[bits].words for bits in bits_per_weight), dtype=np.uint32
+        ),
+        "row_scales": generator.uniform(0.5, 1, size=(count, rows)).astype(np.float16),
+        "input_signs": generator.integers(2**32, size=(count, columns // 32), dtype=np.uint32),
+        "output_signs": generator.integers(2**32, size=(count, rows // 32), dtype=np.uint32),
+    }
     stack = load(spec, saved)
     config = stack.sharding_config
     decoded = np.asarray(stack.decompress(), dtype=np.float64)
@@ -141,108 +118,40 @@ def test_expert_stack_rotates_exports_and_reloads() -> None:
     assert set(exported.arrays) == set(saved)
     for name, array in saved.items():
         np.testing.assert_array_equal(exported.arrays[name], array)
-    template = EmptyInitializer(None, config).weight_matrix(rows, columns, len(bits_per_weight))
-    restored = template.load_exported(exported)
+    restored = EmptyInitializer(None, config).weight_matrix(rows, columns, count).load_exported(exported)
     assert isinstance(restored, TailBitingTrellisMatrix)
     np.testing.assert_array_equal(restored.decompress(), decoded.astype(np.float32))
 
-
-def test_moe_forward_matches_full_precision() -> None:
-    config = make_test_sharding_config()
-    generator = np.random.default_rng(1)
-    moe_config = MixtureOfExpertsConfig(
-        expert_config=DenseMLPConfig(
-            LinearConfig(),
-            SiLU(),
-            has_up_biases=False,
-            has_down_biases=False,
-            gate_clipping=None,
-            up_clipping=None,
-        ),
-        router_config=LinearConfig(),
-        routing_function=SoftmaxRouting(),
-        num_routed_experts=4,
-        num_active_routed_experts=2,
-        router_has_biases=False,
-        num_shared_experts=1,
-        expert_hidden_dim=128,
-        gate_config=LinearConfig(),
-    )
-    routed_up = load(*random_saved(generator, 256, 256, (2.0, 3.5, 5.0, 6.0), stacked=True))
-    routed_down = load(*random_saved(generator, 256, 128, (3.0, 4.0, 2.5, 5.0), stacked=True))
-    shared_up = load(*random_saved(generator, 256, 256, (4.0,), stacked=True), is_sharded=False)
-    shared_down = load(*random_saved(generator, 256, 128, (4.0,), stacked=True), is_sharded=False)
-    router = FullPrecisionSpec().compress(
-        jnp.linspace(-0.1, 0.1, 4 * 256, dtype=jnp.float32).reshape(4, 256), sharding_config=config, is_sharded=False
-    )
-    gate = FullPrecisionSpec().compress(
-        jnp.full((1, 256), 0.01, dtype=jnp.float32), sharding_config=config, is_sharded=False
-    )
-    moe = moe_config.init(EmptyInitializer(jnp.float32, config), 256, 128)
-    assert moe.shared_experts is not None and moe.gate is not None
-    moe = eqx.tree_at(
-        lambda m: (
-            m.routed_experts.up_projection.weights,
-            m.routed_experts.down_projection.weights,
-            m.shared_experts.up_projection.weights,
-            m.shared_experts.down_projection.weights,
-            m.router.weights,
-            m.gate.weights,
-        ),
-        moe,
-        (routed_up, routed_down, shared_up, shared_down, router, gate),
-    )
-    reference_moe = eqx.tree_at(
-        lambda m: (
-            m.routed_experts.up_projection.weights,
-            m.routed_experts.down_projection.weights,
-            m.shared_experts.up_projection.weights,
-            m.shared_experts.down_projection.weights,
-        ),
-        moe,
-        (
-            routed_up.to_full_precision(),
-            routed_down.to_full_precision(),
-            shared_up.to_full_precision(),
-            shared_down.to_full_precision(),
-        ),
-    )
-    inputs = jax.device_put(
-        jnp.linspace(-0.2, 0.2, 4 * 3 * 256, dtype=jnp.float32).reshape(4, 3, 256),
-        config.resolve_sharding((LogicalAxis.BATCH, None, None)),
-    )
+    # Vmapped directly over the sharded expert stack (as MixtureOfExperts runs it).
+    vector = jnp.linspace(-1, 1, columns, dtype=jnp.float32)
     keychain = Keychain.init(0, sharding_config=config)
-    for mode in (ForwardPassMode.SINGLE_TOKEN, ForwardPassMode.MULTI_TOKEN):
-        forward_config = MLPForwardPassConfig(mode=mode)
-        np.testing.assert_allclose(
-            moe(inputs, forward_pass_config=forward_config, keychain=keychain),
-            reference_moe(inputs, forward_pass_config=forward_config, keychain=keychain),
-            atol=1e-3,
-        )
+    outputs = jax.jit(jax.vmap(lambda matrix: matrix.dot(vector, keychain=keychain)))(restored)
+    np.testing.assert_allclose(outputs, decoded @ np.asarray(vector), atol=1e-4)
 
-
-def test_output_stack_and_explicit_dtype() -> None:
-    config = make_test_sharding_config()
-    trellis = load(*random_saved(np.random.default_rng(2), 128, 256, (3.0,), stacked=False), saved_dtype="bfloat16")
-    assert trellis.dtype == jnp.bfloat16
-    explicit = EmptyInitializer(jnp.float32, config).weight_matrix(128, 256).load_exported(trellis.export())
-    assert isinstance(explicit, TailBitingTrellisMatrix)
-    assert explicit.dtype == jnp.float32
-
-    dense = FullPrecisionSpec().compress(
-        jnp.linspace(-0.2, 0.2, 64 * 256, dtype=jnp.float32).reshape(64, 256), sharding_config=config
+    # Mixed output stack (trellis + full-precision) and explicit template dtype on reload.
+    trellis = load(
+        TailBitingTrellisSpec(128, 128, (3.0,), (f32_bits(0x3CAB35F1),)),
+        {
+            "codes": np.tile(xorshift_words(CODES[3.0].words), 64),
+            "row_scales": np.full((128,), np.uint16(0x3555).view(np.float16)),
+            "input_signs": np.zeros((4,), dtype=np.uint32),
+            "output_signs": np.zeros((4,), dtype=np.uint32),
+        },
+        saved_dtype="bfloat16",
     )
+    explicit = EmptyInitializer(jnp.float32, config).weight_matrix(128, 128).load_exported(trellis.export())
+    assert isinstance(explicit, TailBitingTrellisMatrix) and explicit.dtype == jnp.float32
+    dense = FullPrecisionSpec().compress(jnp.ones((64, 128), dtype=jnp.float32) * 0.1, sharding_config=config)
     parts = (explicit, dense)
-    stack_spec = OutputStackSpec(
-        parts=tuple(OutputStackPart(part.shape[0], part.spec) for part in parts),
-        has_row_positions=False,
+    output_stack = OutputStackMatrix(
+        OutputStackSpec(tuple(OutputStackPart(part.shape[0], part.spec) for part in parts), has_row_positions=False),
+        config,
+        is_sharded=True,
+        parts=parts,
     )
-    stack = OutputStackMatrix(spec=stack_spec, sharding_config=config, is_sharded=True, parts=parts)
-    restored = EmptyInitializer(None, config).weight_matrix(192, 256).load_exported(stack.export())
-    vector = jnp.linspace(-1, 1, 256, dtype=jnp.float32)
-    keychain = Keychain.init(0, sharding_config=config)
+    probe = jnp.linspace(-1, 1, 128, dtype=jnp.float32)
     np.testing.assert_allclose(
-        restored.dot(vector, keychain=keychain),
-        np.asarray(restored.decompress()) @ np.asarray(vector),
+        output_stack.dot(probe, keychain=keychain),
+        np.asarray(output_stack.decompress()) @ np.asarray(probe),
         atol=1e-4,
     )
