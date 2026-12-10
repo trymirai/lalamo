@@ -16,6 +16,8 @@ pytestmark = [pytest.mark.fast, pytest.mark.usefixtures("fake_mesh")]
 # Reference vectors of the format, per code: the sum and the check of the 256 values decoded from the xorshift32 tile,
 # the fp32 bits of the code scale, and the fp32 bits of the first 4 rotated weights with row scale fp16 0x3555.
 REFERENCE_VECTORS = {
+    1.0: (32146, 0x003DD098, 0x3C93986F, (0xBF04BC2A, 0xBE1BE4AC, 0xBF0332AC, 0x3E4EDB61)),
+    1.5: (32661, 0x00414C64, 0x3C93986F, (0x3DC05FF4, 0xBE9DDFE8, 0xBC67B6E2, 0xBECBFCA9)),
     2.0: (32953, 0x0043D88E, 0x3C99E99B, (0xBF2DADD8, 0x3E824B99, 0xBD6FEDC0, 0x3E045C8C)),
     2.5: (31815, 0x003F11F1, 0x3CA84241, (0x3E17B545, 0xBE8D6D5D, 0xBD9F2EBE, 0xBE0EAC46)),
     3.0: (33981, 0x0040FF36, 0x3CAB35F1, (0x3F5553CD, 0x3EA2C4EE, 0x3F38CC96, 0x3E21806D)),
@@ -83,7 +85,7 @@ def test_tiles_and_weights_match_the_reference_vectors(bits: float) -> None:
 
 
 def test_expert_stack_rotates_exports_and_reloads() -> None:
-    bits_per_weight = (2.0, 3.5, 5.0, 6.0)
+    bits_per_weight = (1.0, 2.0, 3.5, 5.0, 1.5, 6.0)
     rows, columns = 256, 512
     count, tiles = len(bits_per_weight), (rows // 16) * (columns // 16)
     generator = np.random.default_rng(0)
