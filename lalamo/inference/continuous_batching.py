@@ -287,17 +287,17 @@ class ContinuousBatchingEngine:
 
         state_dtype = DecoderForwardPassConfig.for_inference().embedding_forward_pass_config.activation_dtype
         state_shape = jax.eval_shape(lambda: model.decoder.init_static_state(1, 1, state_dtype))
-        page_bytes = config.page_size * sum(
-            leaf.size // leaf.shape[1] * leaf.dtype.itemsize
+        # Layer states wrap their mixer's state: attention keys and values grow per token and live in pages, while
+        # every other leaf (recurrent mixers, stream ops, output convolutions) is a fixed per-slot state.
+        kv_leaves = [
+            leaf
             for layer in state_shape
-            if isinstance(layer, StaticKVCacheLayer)
-            for leaf in (layer.keys, layer.values)
-        )
-        recurrent_bytes = sum(
-            leaf.size * leaf.dtype.itemsize
-            for layer in state_shape
-            if not isinstance(layer, StaticKVCacheLayer)
-            for leaf in jax.tree.leaves(layer)
+            if isinstance(layer.mixer, StaticKVCacheLayer)
+            for leaf in (layer.mixer.keys, layer.mixer.values)
+        ]
+        page_bytes = config.page_size * sum(leaf.size // leaf.shape[1] * leaf.dtype.itemsize for leaf in kv_leaves)
+        recurrent_bytes = sum(leaf.size * leaf.dtype.itemsize for leaf in jax.tree.leaves(state_shape)) - sum(
+            leaf.size * leaf.dtype.itemsize for leaf in kv_leaves
         )
         vocab_size = model.decoder.vocab_size
         pages_per_slot = math.ceil(context_length / config.page_size)
