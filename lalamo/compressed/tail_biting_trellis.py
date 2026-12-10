@@ -55,6 +55,8 @@ class TrellisCode(NamedTuple):
 
 # Keyed by bits per weight, which the spec stores as JSON numbers.
 CODES = {
+    1.0: TrellisCode(24, 4, 0, 1, 0, 0, 32347),
+    1.5: TrellisCode(24, 6, 0, 1, 0, 0, 32347),
     2.0: TrellisCode(32, 8, 0, 1, 0, 0, 32347),
     2.5: TrellisCode(32, 10, 0, 1, 0, 0, 32347),
     3.0: TrellisCode(32, 12, 0, 1, 0, 0, 32347),
