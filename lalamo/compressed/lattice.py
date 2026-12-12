@@ -4,7 +4,7 @@ from typing import Literal, Self
 import jax.numpy as jnp
 from jax.core import Tracer
 from jax.sharding import PartitionSpec
-from jaxtyping import Array, DTypeLike, Float, Int, Int8, Key, UInt8
+from jaxtyping import Array, DTypeLike, Float, Int8, Key, UInt8, UInt32
 
 from lalamo.initializer import RandomInitializer
 from lalamo.module import Keychain, field
@@ -122,7 +122,7 @@ class LatticeMatrix(EmbeddingMatrix[LatticeSpec]):
 
     def lookup_embedding(
         self,
-        row_index: int | Int[Array, "*batch"],
+        row_index: UInt32[Array, "*batch"],
         *,
         keychain: Keychain,  # noqa: ARG002
         dtype: DTypeLike | None = None,

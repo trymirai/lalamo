@@ -245,7 +245,8 @@ class Weaver(DraftAdapter[WeaverConfig]):
         *,
         keychain: Keychain,
     ) -> Float[Array, "rows channels"]:
-        embeddings = lookup_sharded_indices(embedding_weights, jnp.maximum(token_ids, 0)).astype(jnp.float32)
+        token_rows = jnp.maximum(token_ids, 0).astype(jnp.uint32)
+        embeddings = lookup_sharded_indices(embedding_weights, token_rows).astype(jnp.float32)
         (projected,) = call_vmapped(
             self.embedding_projection,
             call_vmapped(self.embedding_norm, embeddings),
@@ -341,7 +342,8 @@ class Weaver(DraftAdapter[WeaverConfig]):
             keychain=keychain,
             added_sharding_axis=self.sharding_config.resolve_axis(LogicalAxis.BATCH),
         )
-        candidate_weights = lookup_sharded_indices(lm_head, jnp.maximum(candidate_ids, 0)).astype(jnp.bfloat16)
+        candidate_rows = jnp.maximum(candidate_ids, 0).astype(jnp.uint32)
+        candidate_weights = lookup_sharded_indices(lm_head, candidate_rows).astype(jnp.bfloat16)
         residual = jnp.einsum("rh,rch->rc", query.astype(jnp.bfloat16), candidate_weights).astype(jnp.float32)
         valid = (candidate_ids >= 0) & jnp.isfinite(candidate_scores)
         logits = jnp.where(valid, candidate_scores.astype(jnp.float32) + residual, -jnp.inf)

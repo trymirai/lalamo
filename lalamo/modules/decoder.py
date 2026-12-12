@@ -5,6 +5,7 @@ from typing import Self
 
 import equinox as eqx
 import jax
+import jax.numpy as jnp
 from einops import rearrange
 from jax.lax import DotAlgorithmPreset
 from jaxtyping import Array, Bool, DTypeLike, Float, Int
@@ -143,7 +144,7 @@ class PerLayerEmbedding(LalamoModule[PLEModelConfig]):
         embedding_keychain, projection_keychain = keychain.split()
         token_ple = (
             self.token_embedding.lookup_embedding(
-                token_ids,
+                token_ids.astype(jnp.uint32),
                 keychain=embedding_keychain,
                 forward_pass_config=forward_pass_config,
             )

@@ -67,3 +67,4 @@ _tmp
 !.github
 
 .env
+checks/

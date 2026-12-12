@@ -29,6 +29,9 @@ class LazyDict[K, V](Mapping[K, V]):
     stored_keys: set[K]
     getter: Callable[[K], V]
 
+    def __contains__(self, key: object) -> bool:
+        return key in self.stored_keys
+
     def __getitem__(self, key: K) -> V:
         if key not in self.stored_keys:
             raise KeyError(key)
