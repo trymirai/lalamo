@@ -5,15 +5,18 @@ from enum import StrEnum
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax.sharding import NamedSharding
 from jaxtyping import Array, Bool, DTypeLike, Float, Int
 
 from lalamo.utils.sharding import with_sharding
 
-from .mlp import RoutingFunction, RoutingIntervention, RoutingMap
+from .mlp import RoutingFunction, RoutingIntervention, RoutingMap, SoftmaxRouting
 from .token_mixer import StateLayerBase
 
 __all__ = [
+    "AllowedSetRouting",
+    "AllowedSetState",
     "BlockObjective",
     "BlockSetRouting",
     "BlockState",
@@ -22,7 +25,12 @@ __all__ = [
     "ExpertCacheState",
     "ScoredCacheRouting",
     "ScoredCacheState",
+    "TreeBatchRouting",
+    "TreeMassRouting",
+    "TreeOwnRouting",
     "TreeSetRouting",
+    "TreeWeightState",
+    "TreeWeightedMassRouting",
     "WindowState",
     "WindowedRouting",
 ]
@@ -547,6 +555,10 @@ class BlockObjective(StrEnum):
     MASS = "mass"
     # The summed ranking score of the experts the tokens end up with inside the set, substitutes included.
     SCORE = "score"
+    # The same greedy with the value of an expert being its share of the token's softmax mixture.
+    SHARE = "share"
+    # The experts of MASS, and no substitutes: a token dispatches only its own experts inside the set.
+    OWN = "own"
 
 
 class BlockState(StateLayerBase):
@@ -582,11 +594,26 @@ class BlockSetRouting(RoutingIntervention):
     when the best gain falls below `threshold`, but not before the set holds the experts one token needs,
     and never beyond `max_size` experts.
 
+    With `objective` SHARE the set is chosen by the greedy of SCORE over another value: the weight a softmax
+    over all the scores of a token gives an expert, divided by the sum of those weights over the token's own
+    experts. The own experts of a token are then worth their mixing weights, and a substitute the weight it
+    would enter the token's mixture with. This is the value for a routing function that mixes experts by a
+    softmax of their scores: there the weight of an expert falls off exponentially down the ranking while its
+    score falls off linearly. Under any other routing function the value is still the softmax of its ranking
+    scores, which is then not its mixture. `TreeMassRouting` is this objective on a tree.
+
+    With `objective` OWN the set is the one MASS chooses by `threshold` (every expert whose mass is at least
+    `threshold`, and the floor), but a token is not given substitutes: it dispatches those of its own experts
+    that lie in the set, and the weights of these are rescaled to the sum the routing function gave the whole
+    selection. An expert that few tokens want is then simply not run for them, instead of being replaced by an
+    expert they did not select. The first expert of a token is dispatched always, so `forced_top` must be at
+    least one for the set to hold everything the block reads.
+
     `forced_top` is a floor: the experts the routing function ranks first, second, ... up to `forced_top` at
-    any token of the block are in the set of the block whatever their mass or gain. Under MASS they are added
-    to the set the rule would choose anyway. Under SCORE the greedy takes them first (in the order of their
-    gain) and then goes on as before, so with `size` they count towards the size and a `size` smaller than
-    their number leaves some of them out.
+    any token of the block are in the set of the block whatever their mass or gain. Under MASS and OWN they are
+    added to the set the rule would choose anyway. Under SCORE and SHARE the greedy takes them first (in the order of
+    their gain) and then goes on as before, so with `size` they count towards the size and a `size` smaller
+    than their number leaves some of them out.
 
     The rule is not causal inside a block: the set depends on all its tokens, so a token is routed with
     knowledge of the tokens after it. It stands for a verification pass that scores a block of drafted
@@ -615,10 +642,16 @@ class BlockSetRouting(RoutingIntervention):
             raise ValueError(f"max_size must be positive, got {self.max_size}")
         if self.forced_top < 0:
             raise ValueError(f"forced_top must be non-negative, got {self.forced_top}")
+        if self.objective is BlockObjective.OWN and (self.threshold is None or self.forced_top < 1):
+            raise ValueError("the OWN objective chooses its set by a threshold and needs a floor of at least one")
 
     @property
     def routes_blocks(self) -> bool:
         return True
+
+    @property
+    def may_drop_experts(self) -> bool:
+        return self.objective is BlockObjective.OWN
 
     def init_state(self, num_experts: int, dtype: DTypeLike) -> StateLayerBase | None:  # noqa: ARG002
         return BlockState(active_tokens=jnp.zeros((), dtype=jnp.int32))
@@ -699,7 +732,18 @@ class BlockSetRouting(RoutingIntervention):
                 in_set = self._greedy_score_set(
                     member.astype(jnp.float32), above_lowest / own_total, forced, num_active
                 )
+            case BlockObjective.SHARE:
+                share = jax.nn.softmax(scores, axis=-1)
+                own_total = jnp.where(own.any(axis=2), share, 0.0).sum(axis=-1, keepdims=True)
+                in_set = self._greedy_score_set(member.astype(jnp.float32), share / own_total, forced, num_active)
+            case BlockObjective.OWN:
+                assert self.threshold is not None  # checked at construction
+                in_set = (mass >= self.threshold) | forced
         token_set = jnp.einsum("tbw,wbe->tbe", member.astype(jnp.float32), in_set.astype(jnp.float32)) > 0.5
+        seen_after = state.active_tokens + _like(counted.sum(axis=0), state.active_tokens)
+        if self.objective is BlockObjective.OWN:
+            routing = _own_experts_inside(base, own, token_set, active, scores)
+            return routing, BlockState(active_tokens=seen_after)
 
         restricted = jnp.where(token_set, scores, -jnp.inf)
         _, selected = jax.lax.top_k(restricted, num_active)
@@ -714,7 +758,6 @@ class BlockSetRouting(RoutingIntervention):
             ),
             effective_logits=jnp.where(active[:, :, None], restricted, scores),
         )
-        seen_after = state.active_tokens + _like(counted.sum(axis=0), state.active_tokens)
         return routing, BlockState(active_tokens=seen_after)
 
     def _greedy_score_set(
@@ -762,6 +805,15 @@ class BlockSetRouting(RoutingIntervention):
         return taken
 
 
+class TreeWeightState(StateLayerBase):
+    """State of a weighted tree rule: the weight of the node every sequence of the next call stands for.
+
+    The caller writes it before a call; the rule reads it and leaves it as it is.
+    """
+
+    node_weight: Float[Array, "*batch"]
+
+
 @dataclass(frozen=True)
 class TreeSetRouting(RoutingIntervention):
     """One set of experts for a draft tree that a call verifies as a batch of root-to-node paths.
@@ -783,19 +835,43 @@ class TreeSetRouting(RoutingIntervention):
     set. Two copies of a node have the same ancestors and the same set, hence the same routing, so the batch
     computes what a tree-structured pass over the distinct nodes would. Tokens the rule is not active on keep the
     model's own routing.
+
+    With `substitutes` a token instead keeps those of its own experts that lie in the set, with their own mixing
+    weights, and every other slot of its selection is filled, in the order of rank, by a stand-in for the expert
+    it held: the first expert of that expert's list in `substitutes` (one list per expert, most fitting first)
+    that lies in the set and that the token does not run yet; when none does, the expert of the set the routing
+    function ranks highest among those still free. A stand-in takes the mixing weight of the expert it replaces,
+    so the weights of a token still sum as the routing function made them.
+
+    With `own_normalization` (softmax routing only) every expert a token runs gets the weight a softmax over the
+    token's OWN selection gives it: exp(score) over the sum of exp over the token's own top-k. Its own experts
+    inside the set keep their weights, and an expert of the set it did not select enters with the weight it would
+    have had among them, instead of the weights being renormalized over what runs; the weights then sum to less
+    than one when the token runs experts it did not select. Not together with `substitutes`.
     """
 
     threshold: float
     max_size: int = 48
     forced_top: int = 0
+    substitutes: tuple[tuple[int, ...], ...] | None = None
+    own_normalization: bool = False
 
     def __post_init__(self) -> None:
+        if self.substitutes is not None and self.own_normalization:
+            raise ValueError("stand-ins keep the weights of the experts they replace; own_normalization has no say")
         if self.threshold < 0.0:
             raise ValueError(f"threshold must be non-negative, got {self.threshold}")
         if self.max_size < 1:
             raise ValueError(f"max_size must be positive, got {self.max_size}")
         if self.forced_top < 0:
             raise ValueError(f"forced_top must be non-negative, got {self.forced_top}")
+        if self.substitutes is not None:
+            experts = len(self.substitutes)
+            for expert, listed in enumerate(self.substitutes):
+                if len(set(listed)) != len(listed) or any(not 0 <= other < experts for other in listed):
+                    raise ValueError(f"the stand-ins of expert {expert} must be distinct experts, got {listed}")
+                if expert in listed:
+                    raise ValueError(f"expert {expert} cannot stand in for itself")
 
     @property
     def routes_blocks(self) -> bool:
@@ -834,32 +910,62 @@ class TreeSetRouting(RoutingIntervention):
         active_from_here = jnp.cumsum(counted[::-1], axis=0)[::-1]
         node = (active & (active_from_here == 1)).astype(jnp.float32)
 
+        node_weight = self._node_weights(node, state)
+
         own = base.active_expert_indices[..., None] == jnp.arange(num_experts)  # [tokens, batch, active, experts]
-        above_lowest = scores - scores.min(axis=-1, keepdims=True)
-        own_total = jnp.where(own.any(axis=2), above_lowest, 0.0).sum(axis=-1, keepdims=True)
-        values = above_lowest / own_total
+        values = self._values(scores, own.any(axis=2), routing_function)
         if self.forced_top > 0:
             _, first = jax.lax.top_k(scores, min(self.forced_top, num_experts))
             ranked_first = (first[..., None] == jnp.arange(num_experts)).any(axis=2)
             forced = jnp.einsum("tb,tbe->e", node, ranked_first.astype(jnp.float32)) > 0.5
         else:
             forced = jnp.zeros((num_experts,), dtype=jnp.bool_)
-        in_set = self._greedy_set(node, values, forced, num_active)
-
-        restricted = jnp.where(in_set, scores, -jnp.inf)
-        _, selected = jax.lax.top_k(restricted, num_active)
-        selected = _like(selected, base.active_expert_indices)
-        weights = jax.vmap(lambda step, chosen: routing_function.weights_of(step, chosen, biases))(
-            router_logits, selected
-        )
-        routing = RoutingMap(
-            active_expert_indices=jnp.where(active[:, :, None], selected, base.active_expert_indices),
-            active_expert_weights=jnp.where(
-                active[:, :, None], _like(weights, base.active_expert_weights), base.active_expert_weights
-            ),
-            effective_logits=jnp.where(active[:, :, None], restricted, scores),
+        in_set = self._greedy_set(node_weight, values, forced, num_active)
+        token_set = jnp.broadcast_to(in_set, scores.shape)
+        routing = _routed_inside(
+            token_set,
+            active,
+            router_logits,
+            scores,
+            base,
+            routing_function,
+            num_active,
+            biases,
+            self.substitutes,
+            own_normalization=self.own_normalization,
         )
         return routing, state
+
+    def _node_weights(
+        self,
+        node: Float[Array, "tokens batch"],
+        state: StateLayerBase | None,  # noqa: ARG002
+    ) -> Float[Array, "tokens batch"]:
+        """The weight of every token in the gain of an expert: one at the nodes (`node`), zero elsewhere."""
+        return node
+
+    def _token_gain(
+        self,
+        values: Float[Array, "tokens batch experts"],
+        best_values: Float[Array, "tokens batch active"],
+    ) -> Float[Array, "tokens batch experts"]:
+        """What each expert adds to what a token keeps, given the token's best values inside the set (ascending).
+
+        A new expert enters the best of a token by pushing out the weakest of them, so it adds the excess of its value
+        over that weakest one.
+        """
+        return jnp.maximum(values - best_values[..., :1], 0.0)
+
+    def _values(
+        self,
+        scores: Float[Array, "tokens batch experts"],
+        own: Bool[Array, "tokens batch experts"],
+        routing_function: RoutingFunction,  # noqa: ARG002
+    ) -> Float[Array, "tokens batch experts"]:
+        """The value of every expert at every token; the values of a token's own experts (`own`) sum to one."""
+        above_lowest = scores - scores.min(axis=-1, keepdims=True)
+        own_total = jnp.where(own, above_lowest, 0.0).sum(axis=-1, keepdims=True)
+        return above_lowest / own_total
 
     def _greedy_set(
         self,
@@ -868,7 +974,10 @@ class TreeSetRouting(RoutingIntervention):
         forced: Bool[Array, " experts"],
         num_active: int,
     ) -> Bool[Array, " experts"]:
-        """The set of the call: the greedy of the class docstring over the tokens that `node` marks."""
+        """The set of the call: the greedy of the class docstring over the tokens that `node` marks.
+
+        `node` is the weight of every token in the gain: zero off the nodes, one at a node of the unweighted rule.
+        """
         num_experts = values.shape[-1]
         expert_ids = jnp.arange(num_experts)
 
@@ -876,8 +985,7 @@ class TreeSetRouting(RoutingIntervention):
             carry: tuple[Array, Array, Array, Array], _: None
         ) -> tuple[tuple[Array, Array, Array, Array], None]:
             taken, best_values, count, growing = carry
-            # A new expert enters the `num_active` best of a token by pushing out the weakest of them.
-            token_gain = jnp.maximum(values - best_values[..., :1], 0.0)
+            token_gain = self._token_gain(values, best_values)
             gain = jnp.where(taken, -jnp.inf, jnp.einsum("tb,tbe->e", node, token_gain))
             floor_left = forced & ~taken
             lays_floor = floor_left.any()
@@ -896,6 +1004,504 @@ class TreeSetRouting(RoutingIntervention):
         )
         (taken, _, _, _), _ = jax.lax.scan(add_expert, initial, None, length=min(self.max_size, num_experts))
         return taken
+
+
+def _stand_ins(
+    own: Int[Array, "tokens batch active"],
+    members: Bool[Array, "tokens batch experts"],
+    scores: Float[Array, "tokens batch experts"],
+    substitutes: tuple[tuple[int, ...], ...],
+) -> Int[Array, "tokens batch active"]:
+    """The experts a token runs under `TreeSetRouting.substitutes` (see its docstring), slot by slot."""
+    num_experts = members.shape[-1]
+    if len(substitutes) != num_experts:
+        raise ValueError(f"stand-in lists for {len(substitutes)} experts, the layer has {num_experts}")
+    listed = max((len(entry) for entry in substitutes), default=0)
+    position = np.full((num_experts, num_experts), listed, dtype=np.int32)
+    for expert, entry in enumerate(substitutes):
+        position[expert, list(entry)] = np.arange(len(entry), dtype=np.int32)
+    position_table = jnp.asarray(position)
+    # Free experts not on the list come after every listed one, in the order the routing function ranks them.
+    score_rank = jnp.argsort(jnp.argsort(-scores, axis=-1, stable=True), axis=-1, stable=True)
+    kept = jnp.take_along_axis(members, own, axis=-1)
+    kept_table = ((own[..., None] == jnp.arange(num_experts)) & kept[..., None]).any(axis=-2)
+
+    def fill(available: Array, slot: Array) -> tuple[Array, Array]:
+        expert = jnp.take(own, slot, axis=-1)
+        on_list = position_table[expert]
+        cost = jnp.where(on_list < listed, on_list, listed + score_rank).astype(jnp.float32)
+        choice = jnp.argmin(jnp.where(available, cost, jnp.inf), axis=-1).astype(own.dtype)
+        need = ~jnp.take(kept, slot, axis=-1)
+        taken = (choice[..., None] == jnp.arange(num_experts)) & need[..., None]
+        return available & ~taken, jnp.where(need, choice, expert)
+
+    _, chosen = jax.lax.scan(fill, members & ~kept_table, jnp.arange(own.shape[-1]))
+    return jnp.moveaxis(chosen, 0, -1)
+
+
+def _routed_inside(
+    token_set: Bool[Array, "tokens batch experts"],
+    active: Bool[Array, "tokens batch"],
+    router_logits: Float[Array, "tokens batch experts"],
+    scores: Float[Array, "tokens batch experts"],
+    base: RoutingMap,
+    routing_function: RoutingFunction,
+    num_active: int,
+    biases: Float[Array, " experts"] | None,
+    substitutes: tuple[tuple[int, ...], ...] | None,
+    *,
+    own_normalization: bool = False,
+) -> RoutingMap:
+    """The routing of the active tokens inside their sets: the routing function's best inside the set with its
+    weights (over the selection, or with `own_normalization` over the token's own selection), or, with
+    `substitutes`, the own experts inside the set and stand-ins with the own weights."""
+    restricted = jnp.where(token_set, scores, -jnp.inf)
+    if substitutes is None:
+        _, selected = jax.lax.top_k(restricted, num_active)
+        selected = _like(selected, base.active_expert_indices)
+        if own_normalization:
+            if not isinstance(routing_function, SoftmaxRouting):
+                raise TypeError(
+                    f"own_normalization needs a softmax routing function, got {type(routing_function).__name__}"
+                )
+            logits = router_logits.astype(jnp.float32)
+            own_total = jax.nn.logsumexp(jnp.take_along_axis(logits, base.active_expert_indices, axis=-1), axis=-1)
+            weights = jnp.exp(jnp.take_along_axis(logits, selected, axis=-1) - own_total[..., None])
+        else:
+            weights = jax.vmap(lambda step, chosen: routing_function.weights_of(step, chosen, biases))(
+                router_logits, selected
+            )
+        effective = restricted
+    else:
+        selected = _like(
+            _stand_ins(base.active_expert_indices, token_set, scores, substitutes), base.active_expert_indices
+        )
+        weights = base.active_expert_weights
+        # The run experts are lifted above every other expert of the set, so that the top-k of the effective
+        # logits is what runs, and the finite entries are still the set.
+        run = (selected[..., None] == jnp.arange(scores.shape[-1])).any(axis=-2)
+        span = scores.max(axis=-1, keepdims=True) - scores.min(axis=-1, keepdims=True) + 1.0
+        effective = jnp.where(run, restricted + span, restricted)
+    return RoutingMap(
+        active_expert_indices=jnp.where(active[:, :, None], selected, base.active_expert_indices),
+        active_expert_weights=jnp.where(
+            active[:, :, None], _like(weights, base.active_expert_weights), base.active_expert_weights
+        ),
+        effective_logits=jnp.where(active[:, :, None], effective, scores),
+    )
+
+
+def _own_experts_inside(
+    base: RoutingMap,
+    own: Bool[Array, "tokens batch active experts"],
+    token_set: Bool[Array, "tokens batch experts"],
+    active: Bool[Array, "tokens batch"],
+    scores: Float[Array, "tokens batch experts"],
+) -> RoutingMap:
+    """The model's own routing with, at every active token, the experts outside `token_set` not dispatched.
+
+    The weights of the dispatched experts are rescaled to the sum the routing function gave the whole
+    selection. The first expert of a token is dispatched whatever the set holds.
+    """
+    first = jnp.arange(own.shape[2]) == 0
+    kept = (own & token_set[:, :, None, :]).any(axis=-1) | first
+    wide = base.active_expert_weights.astype(jnp.float32)
+    kept_mass = jnp.where(kept, wide, 0.0).sum(axis=-1, keepdims=True)
+    rescaled = (jnp.where(kept, wide, 0.0) * (wide.sum(axis=-1, keepdims=True) / kept_mass)).astype(
+        base.active_expert_weights.dtype
+    )
+    return RoutingMap(
+        active_expert_indices=base.active_expert_indices,
+        active_expert_weights=jnp.where(
+            active[:, :, None], _like(rescaled, base.active_expert_weights), base.active_expert_weights
+        ),
+        effective_logits=scores,
+        dispatched=_like(kept, base.active_expert_indices) | ~active[:, :, None],
+    )
+
+
+@dataclass(frozen=True)
+class TreeOwnRouting(RoutingIntervention):
+    """One set of experts for a draft tree verified as a batch of root-to-node paths, without substitutes.
+
+    The layout of a call is that of `TreeSetRouting`: every sequence holds the path from the root to one node,
+    and the node is its last active token. The mass of an expert is the sum, over the nodes, of the share of
+    the mixing weight the model's own routing gives it at the node (zero where the node does not select it). The
+    set of the call is every expert whose mass is at least `threshold`, together with the experts ranked in the
+    first `forced_top` places at any node.
+
+    Every active token dispatches those of its own experts that lie in the set, with weights rescaled to the
+    sum the routing function gave its whole selection; its other experts are not run and nothing replaces them.
+    The first expert of a token is dispatched always, which the floor (`forced_top` of at least one) already
+    puts into the set for every node. Tokens the rule is not active on keep the model's own routing.
+
+    Against `TreeSetRouting`, a node that loses an expert here loses that expert's part of its mixture and no
+    more, where there it also takes in an expert it did not select.
+    """
+
+    threshold: float
+    forced_top: int = 1
+
+    def __post_init__(self) -> None:
+        if self.threshold < 0.0:
+            raise ValueError(f"threshold must be non-negative, got {self.threshold}")
+        if self.forced_top < 1:
+            raise ValueError(f"forced_top must be at least one, got {self.forced_top}")
+
+    @property
+    def routes_blocks(self) -> bool:
+        return True
+
+    @property
+    def may_drop_experts(self) -> bool:
+        return True
+
+    def init_state(self, num_experts: int, dtype: DTypeLike) -> StateLayerBase | None:  # noqa: ARG002
+        return None
+
+    def route(
+        self,
+        router_logits: Float[Array, "batch experts"],  # noqa: ARG002
+        active: Bool[Array, " batch"],  # noqa: ARG002
+        state: StateLayerBase | None,  # noqa: ARG002
+        routing_function: RoutingFunction,  # noqa: ARG002
+        num_active: int,  # noqa: ARG002
+        biases: Float[Array, " experts"] | None = None,  # noqa: ARG002
+    ) -> tuple[RoutingMap, StateLayerBase | None]:
+        raise TypeError("TreeOwnRouting chooses experts for a whole tree at once; it has no single-token step")
+
+    def route_block(
+        self,
+        router_logits: Float[Array, "tokens batch experts"],
+        active: Bool[Array, "tokens batch"],
+        state: StateLayerBase | None,
+        routing_function: RoutingFunction,
+        num_active: int,
+        biases: Float[Array, " experts"] | None = None,
+    ) -> tuple[RoutingMap, StateLayerBase | None]:
+        num_experts = router_logits.shape[-1]
+        scores = jax.vmap(lambda step: routing_function.gating_scores(step, biases))(router_logits)
+        base = jax.vmap(lambda step: routing_function(step, biases, num_active=num_active))(router_logits)
+        active = _like(active, scores[..., 0])
+
+        # The node of a sequence is its last active token: the one with no active token after it.
+        counted = active.astype(jnp.int32)
+        active_from_here = jnp.cumsum(counted[::-1], axis=0)[::-1]
+        node = (active & (active_from_here == 1)).astype(jnp.float32)
+
+        own = base.active_expert_indices[..., None] == jnp.arange(num_experts)  # [tokens, batch, active, experts]
+        own_weights = base.active_expert_weights.astype(jnp.float32)
+        shares = own_weights / own_weights.sum(axis=-1, keepdims=True)
+        share_table = (own.astype(jnp.float32) * shares[..., None]).sum(axis=2)
+        mass = jnp.einsum("tb,tbe->e", node, share_table)
+        _, first = jax.lax.top_k(scores, min(self.forced_top, num_experts))
+        ranked_first = (first[..., None] == jnp.arange(num_experts)).any(axis=2)
+        forced = jnp.einsum("tb,tbe->e", node, ranked_first.astype(jnp.float32)) > 0.5
+        in_set = (mass >= self.threshold) | forced
+        token_set = jnp.broadcast_to(in_set, scores.shape)
+        return _own_experts_inside(base, own, token_set, active, scores), state
+
+
+@dataclass(frozen=True)
+class TreeMassRouting(TreeSetRouting):
+    """`TreeSetRouting` whose value of an expert is its share of the node's mixture.
+
+    A softmax routing function mixes the experts of a token with the softmax of their scores, so what a token
+    loses with an expert is that expert's mixing weight, which falls off exponentially down the ranking, while
+    the score itself falls off linearly. Here the value of an expert at a node is the weight a softmax over all
+    the scores of the node gives it, divided by the sum of those weights over the node's own experts: the own
+    experts of a node are worth their mixing weights, which sum to one, and an expert outside them is worth the
+    weight it would enter the node's mixture with, relative to that mixture. The set grows by the expert that
+    raises the summed value of what the nodes select inside it most and stops when the best gain falls below
+    `threshold`: an expert that carries less than `threshold` of the mixtures of all the nodes together is left
+    out. Everything else -- which tokens are nodes, the floor `forced_top`, `max_size`, the routing of every
+    active token inside the set -- is `TreeSetRouting`.
+
+    The rule is meant for a softmax routing function. Under any other the value is still the softmax of its
+    ranking scores, which is then not its mixture.
+
+    With `expert_scale` (one positive number per expert) the value of an expert is its mixing weight times its
+    scale, again divided by the sum of that product over the node's own experts: with the typical size of an
+    expert's output as its scale, an expert is worth the size of its contribution to the node's output rather
+    than its weight alone.
+
+    With `value_power` p the mixing weight enters the value as its p-th power (times the scale), again normalized
+    over the node's own experts: with p = 2 and the experts' mean output energies as scales an expert is worth the
+    second-order cost of leaving it out, which is what a divergence between the outputs responds to.
+
+    With `loss_power` a > 1 a node is worth a concave function of what it keeps instead of the kept value itself:
+    1 - (1 - kept)^a, where kept is the sum of the node's best values inside the set (one when it keeps all its own
+    experts). A lost share costs more the more of its mixture a node has already lost, so the set spreads the
+    losses over the nodes rather than leaving a few of them with little. The gain of an expert is the rise in that
+    utility, weighted as before; a = 1 is the linear rule.
+    """
+
+    expert_scale: tuple[float, ...] | None = None
+    value_power: float = 1.0
+    loss_power: float = 1.0
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if self.expert_scale is not None and not all(scale > 0.0 for scale in self.expert_scale):
+            raise ValueError("the scale of every expert must be positive")
+        if not self.value_power > 0.0:
+            raise ValueError(f"value_power must be positive, got {self.value_power}")
+        if not self.loss_power >= 1.0:
+            raise ValueError(f"loss_power must be at least one (a concave utility), got {self.loss_power}")
+
+    def _token_gain(
+        self,
+        values: Float[Array, "tokens batch experts"],
+        best_values: Float[Array, "tokens batch active"],
+    ) -> Float[Array, "tokens batch experts"]:
+        excess = super()._token_gain(values, best_values)
+        if self.loss_power == 1.0:
+            return excess
+        # What a node has not kept, before and after the expert enters its best.
+        lost = jnp.clip(1.0 - best_values.sum(axis=-1, keepdims=True), 0.0, 1.0)
+        return lost**self.loss_power - jnp.clip(lost - excess, 0.0, 1.0) ** self.loss_power
+
+    def _values(
+        self,
+        scores: Float[Array, "tokens batch experts"],
+        own: Bool[Array, "tokens batch experts"],
+        routing_function: RoutingFunction,  # noqa: ARG002
+    ) -> Float[Array, "tokens batch experts"]:
+        mass = jax.nn.softmax(scores, axis=-1)
+        if self.value_power != 1.0:
+            mass = mass**self.value_power
+        if self.expert_scale is not None:
+            if len(self.expert_scale) != scores.shape[-1]:
+                raise ValueError(f"{len(self.expert_scale)} expert scales for {scores.shape[-1]} experts")
+            mass = mass * jnp.asarray(self.expert_scale, dtype=jnp.float32)
+        own_total = jnp.where(own, mass, 0.0).sum(axis=-1, keepdims=True)
+        return mass / own_total
+
+
+@dataclass(frozen=True)
+class TreeWeightedMassRouting(TreeMassRouting):
+    """`TreeMassRouting` in which the nodes do not count equally.
+
+    The output of a node is used only when the node is accepted, and the caller, who knows how likely that is,
+    gives every sequence the weight of its node through the rule's state (`TreeWeightState`, one weight per
+    sequence, written before the call). The gain of an expert is the sum over the nodes of weight times the rise
+    in value, and `threshold` is compared with that weighted gain: with the acceptance probability as the
+    weight, the set keeps the largest expected value of the nodes that end up used. The floor `forced_top` and
+    the routing of the tokens inside the set take no weights. Equal weights of one give `TreeMassRouting`.
+    """
+
+    def init_state(self, num_experts: int, dtype: DTypeLike) -> StateLayerBase | None:  # noqa: ARG002
+        return TreeWeightState(node_weight=jnp.ones((), dtype=jnp.float32))
+
+    def _node_weights(
+        self,
+        node: Float[Array, "tokens batch"],
+        state: StateLayerBase | None,
+    ) -> Float[Array, "tokens batch"]:
+        if not isinstance(state, TreeWeightState):
+            raise TypeError(
+                "a weighted tree rule reads the weights of the nodes from its state (TreeWeightState),"
+                f" got {type(state).__name__}"
+            )
+        return node * state.node_weight.astype(jnp.float32)[None, :]
+
+
+@dataclass(frozen=True)
+class TreeBatchRouting(TreeWeightedMassRouting):
+    """`TreeWeightedMassRouting` for several trees verified in one call, every tree with a set of its own.
+
+    The batch holds the trees one after another, `nodes` sequences each: sequences 0 .. nodes - 1 are the paths
+    of the first tree, the next `nodes` those of the second, and so on. A tree with fewer nodes leaves the rest
+    of its sequences without active tokens. Every tree gets the set `TreeWeightedMassRouting` would choose for
+    it alone, from its own nodes and their weights, and every active token is routed inside the set of its
+    sequence's tree. One tree of `nodes` sequences is `TreeWeightedMassRouting` itself.
+    """
+
+    nodes: int = 8
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if self.nodes < 1:
+            raise ValueError(f"a tree holds at least one node, got {self.nodes}")
+
+    def route_block(
+        self,
+        router_logits: Float[Array, "tokens batch experts"],
+        active: Bool[Array, "tokens batch"],
+        state: StateLayerBase | None,
+        routing_function: RoutingFunction,
+        num_active: int,
+        biases: Float[Array, " experts"] | None = None,
+    ) -> tuple[RoutingMap, StateLayerBase | None]:
+        _, batch_size, num_experts = router_logits.shape
+        if batch_size % self.nodes != 0:
+            raise ValueError(f"a batch of {batch_size} sequences is not a whole number of trees of {self.nodes}")
+        scores = jax.vmap(lambda step: routing_function.gating_scores(step, biases))(router_logits)
+        base = jax.vmap(lambda step: routing_function(step, biases, num_active=num_active))(router_logits)
+        active = _like(active, scores[..., 0])
+
+        counted = active.astype(jnp.int32)
+        active_from_here = jnp.cumsum(counted[::-1], axis=0)[::-1]
+        node = (active & (active_from_here == 1)).astype(jnp.float32)
+        node_weight = self._node_weights(node, state)
+
+        own = base.active_expert_indices[..., None] == jnp.arange(num_experts)  # [tokens, batch, active, experts]
+        values = self._values(scores, own.any(axis=2), routing_function)
+        # member[b, g]: sequence b is a path of tree g.
+        member = (jnp.arange(batch_size)[:, None] // self.nodes == jnp.arange(batch_size // self.nodes)).astype(
+            jnp.float32
+        )
+        if self.forced_top > 0:
+            _, first = jax.lax.top_k(scores, min(self.forced_top, num_experts))
+            ranked_first = (first[..., None] == jnp.arange(num_experts)).any(axis=2)
+            forced = jnp.einsum("tb,bg,tbe->ge", node, member, ranked_first.astype(jnp.float32)) > 0.5
+        else:
+            forced = jnp.zeros((batch_size // self.nodes, num_experts), dtype=jnp.bool_)
+        in_set = self._greedy_sets(node_weight, values, forced, member, num_active)
+        sequence_set = jnp.einsum("bg,ge->be", member, in_set.astype(jnp.float32)) > 0.5
+        token_set = jnp.broadcast_to(sequence_set[None], scores.shape)
+        return (
+            _routed_inside(
+                token_set,
+                active,
+                router_logits,
+                scores,
+                base,
+                routing_function,
+                num_active,
+                biases,
+                self.substitutes,
+                own_normalization=self.own_normalization,
+            ),
+            state,
+        )
+
+    def _greedy_sets(
+        self,
+        node: Float[Array, "tokens batch"],
+        values: Float[Array, "tokens batch experts"],
+        forced: Bool[Array, "trees experts"],
+        member: Float[Array, "batch trees"],
+        num_active: int,
+    ) -> Bool[Array, "trees experts"]:
+        """The set of every tree: `TreeSetRouting._greedy_set` run for all the trees at once, each on the tokens
+        of its own sequences."""
+        num_experts = values.shape[-1]
+        expert_ids = jnp.arange(num_experts)
+        weight = node[:, :, None] * member[None, :, :]  # [tokens, batch, trees]: the token's weight in its tree
+        # A token that is no node weighs nothing in any gain. Its values are dropped as well: the rows of a tree
+        # with fewer nodes are padding, and whatever a padded row holds must not reach the sums of the others.
+        values = jnp.where(node[:, :, None] > 0.0, values, 0.0)
+
+        def add_expert(
+            carry: tuple[Array, Array, Array, Array], _: None
+        ) -> tuple[tuple[Array, Array, Array, Array], None]:
+            taken, best_values, count, growing = carry
+            token_gain = self._token_gain(values, best_values)
+            gain = jnp.where(taken, -jnp.inf, jnp.einsum("tbg,tbe->ge", weight, token_gain))
+            floor_left = forced & ~taken
+            lays_floor = floor_left.any(axis=-1)
+            best = jnp.argmax(jnp.where(lays_floor[:, None] & ~floor_left, -jnp.inf, gain), axis=-1)
+            adds = growing & (lays_floor | (count < num_active) | (gain.max(axis=-1) >= self.threshold))
+            added = (best[:, None] == expert_ids) & adds[:, None]
+            sequence_added = jnp.einsum("bg,ge->be", member, added.astype(values.dtype))
+            candidate = (values * sequence_added[None]).sum(axis=-1, keepdims=True)
+            best_values = jnp.sort(jnp.concatenate([best_values, candidate], axis=-1), axis=-1)[..., 1:]
+            return (taken | added, best_values, count + adds.astype(jnp.int32), adds), None
+
+        trees = member.shape[1]
+        initial = (
+            jnp.zeros((trees, num_experts), dtype=jnp.bool_),
+            values[..., :num_active] * 0.0,
+            jnp.zeros((trees,), dtype=jnp.int32),
+            jnp.ones((trees,), dtype=jnp.bool_),
+        )
+        (taken, _, _, _), _ = jax.lax.scan(add_expert, initial, None, length=min(self.max_size, num_experts))
+        return taken
+
+
+class AllowedSetState(StateLayerBase):
+    """What `AllowedSetRouting` reads: for every token of every sequence, the experts it may dispatch.
+
+    The caller writes it before a call; the rule reads it and leaves it as it is.
+    """
+
+    allowed: Bool[Array, "*batch tokens experts"]
+
+
+@dataclass(frozen=True)
+class AllowedSetRouting(RoutingIntervention):
+    """Every token routed inside a set of experts the caller gives it.
+
+    The sets come through the rule's state (`AllowedSetState`): `allowed[b, t, e]` says whether token t of
+    sequence b may dispatch expert e. A token whose set holds at least as many experts as a token dispatches is
+    routed to the experts the routing function ranks highest inside its set, with the mixing weights the routing
+    function gives that selection. Any other token (a set with fewer experts, or none: the caller's way to leave
+    a token alone) keeps the model's own routing.
+
+    The rule chooses nothing itself. It replays, in a pass over a whole row, the sets another pass chose: a
+    verification pass under a tree rule gives every node of a tree the tree's set, and a later pass over the
+    accepted tokens, each with the set of its tree, routes them as that verification did.
+
+    The selection inside a set carries no gradient; the mixing weights are those of the live router logits.
+    """
+
+    @property
+    def routes_blocks(self) -> bool:
+        return True
+
+    def init_state(self, num_experts: int, dtype: DTypeLike) -> StateLayerBase | None:  # noqa: ARG002
+        # No token and no set: a call must bring its own sets, and a mixture without them refuses the call.
+        return AllowedSetState(allowed=jnp.zeros((0, num_experts), dtype=jnp.bool_))
+
+    def route(
+        self,
+        router_logits: Float[Array, "batch experts"],  # noqa: ARG002
+        active: Bool[Array, " batch"],  # noqa: ARG002
+        state: StateLayerBase | None,  # noqa: ARG002
+        routing_function: RoutingFunction,  # noqa: ARG002
+        num_active: int,  # noqa: ARG002
+        biases: Float[Array, " experts"] | None = None,  # noqa: ARG002
+    ) -> tuple[RoutingMap, StateLayerBase | None]:
+        raise TypeError("AllowedSetRouting routes the tokens of a call from their given sets; it has no single step")
+
+    def route_block(
+        self,
+        router_logits: Float[Array, "tokens batch experts"],
+        active: Bool[Array, "tokens batch"],
+        state: StateLayerBase | None,
+        routing_function: RoutingFunction,
+        num_active: int,
+        biases: Float[Array, " experts"] | None = None,
+    ) -> tuple[RoutingMap, StateLayerBase | None]:
+        if not isinstance(state, AllowedSetState):
+            raise TypeError(f"AllowedSetRouting reads the sets from its state (AllowedSetState), got {state!r}")
+        num_tokens, batch_size, num_experts = router_logits.shape
+        if state.allowed.shape != (batch_size, num_tokens, num_experts):
+            raise ValueError(
+                f"the sets of a call of {batch_size} sequences of {num_tokens} tokens have the shape"
+                f" {(batch_size, num_tokens, num_experts)}, got {state.allowed.shape}"
+            )
+        scores = jax.vmap(lambda step: routing_function.gating_scores(step, biases))(router_logits)
+        base = jax.vmap(lambda step: routing_function(step, biases, num_active=num_active))(router_logits)
+        active = _like(active, scores[..., 0])
+        allowed = _like(jnp.swapaxes(state.allowed, 0, 1), scores > 0.0)  # [tokens, batch, experts]
+        ruled = active & (allowed.sum(axis=-1) >= num_active)
+
+        restricted = jnp.where(allowed, jax.lax.stop_gradient(scores), -jnp.inf)
+        _, selected = jax.lax.top_k(restricted, num_active)
+        selected = _like(selected, base.active_expert_indices)
+        weights = jax.vmap(lambda step, chosen: routing_function.weights_of(step, chosen, biases))(
+            router_logits, selected
+        )
+        routing = RoutingMap(
+            active_expert_indices=jnp.where(ruled[:, :, None], selected, base.active_expert_indices),
+            active_expert_weights=jnp.where(
+                ruled[:, :, None], _like(weights, base.active_expert_weights), base.active_expert_weights
+            ),
+            effective_logits=jnp.where(ruled[:, :, None], restricted, scores),
+        )
+        return routing, state
 
 
 def _eviction_position(

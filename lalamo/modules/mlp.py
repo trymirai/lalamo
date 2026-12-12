@@ -420,10 +420,11 @@ class RoutingMap(eqx.Module):
     active_expert_indices: Int[Array, "*batch_and_tokens active_experts"]
     active_expert_weights: Float[Array, "*batch_and_tokens active_experts"]
     # The logits the selection was taken over when a rule modified them (None: the router logits as they are).
-    effective_logits: Float[Array, "*batch_and_tokens experts"] | None = None
+    # Keyword-only, as `dispatched` is: a subclass may then add fields of its own without defaults.
+    effective_logits: Float[Array, "*batch_and_tokens experts"] | None = eqx.field(default=None, kw_only=True)
     # Which slots are dispatched (None: all of them). A rule that drops an expert keeps its index, so that the
     # indices of a token stay distinct for the dispatch, gives it weight zero and clears its slot here.
-    dispatched: Bool[Array, "*batch_and_tokens active_experts"] | None = None
+    dispatched: Bool[Array, "*batch_and_tokens active_experts"] | None = eqx.field(default=None, kw_only=True)
 
     def dispatched_indices(self) -> Int[Array, "*batch_and_tokens active_experts"]:
         """The indices with every slot that is not dispatched repeating the first expert of its token.

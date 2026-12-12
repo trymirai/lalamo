@@ -452,15 +452,21 @@ class TransformerLayer[StreamT, MixerInputT](LalamoModule[TransformerLayerConfig
         token_ids: Int[Array, "batch suffix_tokens"] | None = None,
         return_routing_trace: bool = False,
         generation_mask: Bool[Array, "batch suffix_tokens"] | None = None,
+        routing_input: StateLayerBase | None = None,
         *,
         keychain: Keychain,
     ) -> TransformerLayerResult[StreamT, MixerInputT]:
+        """`routing_input` is the state of the mixture's routing rule for a call without a layer `state` (a
+        stateless pass over whole rows): what a rule that reads its state is given there. With a `state` the
+        rule's state is the layer's own and `routing_input` must be left out."""
         if return_suffix_tokens is not None and (return_activation_trace or return_routing_trace):
             raise ValueError("return_suffix_tokens cannot be combined with activation or routing traces.")
         if self.config.kv_source_layer_index is not None and self.mlp.body.keeps_routing_state:
             raise NotImplementedError("A stateful routing intervention on a KV-sharing layer has no state slot.")
         owns_state = state is not None and self.config.kv_source_layer_index is None
-        routing_state = state.routing if owns_state else None
+        if state is not None and routing_input is not None:
+            raise ValueError("routing_input is for a call without a state; with a state the rule reads state.routing")
+        routing_state = state.routing if owns_state else routing_input
         mixer_keychain, mlp_keychain, stream_op_keychain = keychain.split(3)
         num_stream_ops = len(self.prologue) + len(self.epilogue)
         if num_stream_ops > 0:
