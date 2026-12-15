@@ -1,35 +1,25 @@
 import csv
 from pathlib import Path
-from typing import Annotated, Literal, NamedTuple, cast
+from typing import Annotated, NamedTuple
 
 import jax
 import jax.numpy as jnp
 import typer
 
 from lalamo.compressed.data.distortion import DISTORTION_CSV, DistortionKey
-from lalamo.compressed.lloyd_max import LloydMaxSpec
 from lalamo.compressed.microfloat import MicrofloatScaleMode, MicrofloatSpec
 from lalamo.compressed.quantized_spec import QuantizedSpec
 from lalamo.utils.sharding import ShardingConfig
 from lalamo.weight_matrix import CompressionImplementation
 
-DEFAULT_LLOYD_MAX_BITS = (2, 3, 4, 6, 8)
 DEFAULT_GROUP_SIZES = (2, 4, 16, 32, 64, 128)
-DEFAULT_BIAS_BITS = (2, 3, 4, 6, 8)
 DEFAULT_MICROFLOAT_SCALE_MODES = ("mxfp4", "nvfp4")
 DEFAULT_SAMPLE_GROUPS = 8192
-MAX_BIAS_SEARCH_ELEMENTS_PER_CHUNK = 8_388_608
 
 
 class _DistortionRow(NamedTuple):
     key: DistortionKey
     distortion: float
-
-
-def _format_optional_int(value: int | None) -> str:
-    if value is None:
-        return ""
-    return str(value)
 
 
 def _format_optional_float(value: float | None) -> str:
@@ -39,7 +29,7 @@ def _format_optional_float(value: float | None) -> str:
 
 
 def _default_configs() -> tuple[DistortionKey, ...]:
-    configs = [
+    return tuple(
         DistortionKey(
             format_name="microfloat",
             bits=4,
@@ -48,31 +38,12 @@ def _default_configs() -> tuple[DistortionKey, ...]:
         )
         for group_size in DEFAULT_GROUP_SIZES
         for scale_mode in DEFAULT_MICROFLOAT_SCALE_MODES
-    ]
-    configs.extend(
-        DistortionKey(
-            format_name="lloyd_max",
-            bits=bits,
-            group_size=group_size,
-            bias_bits=bias_bits,
-        )
-        for group_size in DEFAULT_GROUP_SIZES
-        for bits in DEFAULT_LLOYD_MAX_BITS
-        for bias_bits in (None, *DEFAULT_BIAS_BITS)
     )
-    return tuple(configs)
 
 
 def _spec_from_key(key: DistortionKey) -> QuantizedSpec:
     if key.format_name == "microfloat":
         return MicrofloatSpec(group_size=key.group_size, scale_mode=MicrofloatScaleMode(key.scale_mode))
-
-    if key.format_name == "lloyd_max":
-        return LloydMaxSpec(
-            bits=cast("Literal[2, 3, 4, 6, 8]", key.bits),
-            group_size=key.group_size,
-            bias_bits=cast("Literal[2, 3, 4, 6, 8] | None", key.bias_bits),
-        )
 
     raise ValueError(f"Unsupported quantized format {key.format_name!r}")
 
@@ -81,10 +52,6 @@ def _estimate_distortion(key: DistortionKey, sample_groups: int) -> float:
     spec = _spec_from_key(key)
     sharding_config = ShardingConfig.replicated()
     chunk_size = sample_groups
-    if key.format_name == "lloyd_max" and key.bias_bits is not None:
-        bias_levels = 2**key.bias_bits
-        chunk_size = MAX_BIAS_SEARCH_ELEMENTS_PER_CHUNK // (key.group_size * bias_levels)
-        chunk_size = max(1, min(sample_groups, chunk_size))
 
     squared_error_sum = 0.0
     value_count = 0
@@ -113,7 +80,6 @@ def _write_distortions(path: Path, rows: list[_DistortionRow]) -> None:
                 "format",
                 "bits",
                 "group_size",
-                "bias_bits",
                 "scale_mode",
                 "scale_normalization",
                 "residual_scale",
@@ -126,7 +92,6 @@ def _write_distortions(path: Path, rows: list[_DistortionRow]) -> None:
                     row.key.format_name,
                     row.key.bits,
                     row.key.group_size,
-                    _format_optional_int(row.key.bias_bits),
                     row.key.scale_mode,
                     _format_optional_float(row.key.scale_normalization),
                     _format_optional_float(row.key.residual_scale),

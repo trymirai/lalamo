@@ -3,7 +3,6 @@ import jax.numpy as jnp
 import pytest
 
 from lalamo.compressed.int import IntSpec
-from lalamo.compressed.lloyd_max import LloydMaxSpec
 from lalamo.compressed.microfloat import MicrofloatScaleMode, MicrofloatSpec
 from lalamo.compressed.mlx import MLXSpec
 from lalamo.compressed.quantized_spec import QuantizedSpec
@@ -21,9 +20,6 @@ from tests.helpers import make_test_sharding_config
         MLXSpec(bits=2, group_size=32),
         MLXSpec(bits=4, group_size=32),
         MLXSpec(bits=8, group_size=32),
-        LloydMaxSpec(bits=3, group_size=32),
-        LloydMaxSpec(bits=4, group_size=32, bias_bits=3),
-        LloydMaxSpec(bits=6, group_size=32, bias_bits=6),
         MicrofloatSpec(group_size=32),
         MicrofloatSpec(group_size=16, scale_mode=MicrofloatScaleMode.NVFP4),
     ],
@@ -63,8 +59,6 @@ def test_microfloat_rate_matches_compressed_array_byte_count(
         IntSpec(bits=4, group_size=32, is_symmetric=True),
         MLXSpec(bits=2, group_size=32),
         MLXSpec(bits=4, group_size=32),
-        LloydMaxSpec(bits=4, group_size=32),
-        LloydMaxSpec(bits=4, group_size=32, bias_bits=4),
         MicrofloatSpec(group_size=32),
         MicrofloatSpec(group_size=16, scale_mode=MicrofloatScaleMode.NVFP4),
     ],
@@ -106,8 +100,6 @@ def test_microfloat_distortion_matches_inference_quantization_error(
         IntSpec(bits=8, group_size=4, is_symmetric=True, layout=Layout.INPUT_OUTPUT),
         MLXSpec(bits=4, group_size=4, layout=Layout.OUTPUT_INPUT),
         MLXSpec(bits=8, group_size=4, layout=Layout.INPUT_OUTPUT),
-        LloydMaxSpec(bits=4, group_size=4, layout=Layout.OUTPUT_INPUT),
-        LloydMaxSpec(bits=3, group_size=4, layout=Layout.INPUT_OUTPUT),
         MicrofloatSpec(group_size=4, layout=Layout.OUTPUT_INPUT),
         MicrofloatSpec(group_size=4, layout=Layout.INPUT_OUTPUT),
     ],

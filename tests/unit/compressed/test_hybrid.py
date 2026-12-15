@@ -13,8 +13,8 @@ from lalamo.compressed.incoherence import (
     IncoherenceProcessingMode,
     KroneckerSpec,
 )
+from lalamo.compressed.int import IntSpec
 from lalamo.compressed.lattice import LatticeSpec
-from lalamo.compressed.low_rank import LowRankSpec
 from lalamo.compressed.mlx import MLXSpec
 from lalamo.compressed.qtip_gaussian import QtipGaussianSpec, TrellisCodebook
 from lalamo.kernels.hadamard import hadamard_transform
@@ -96,7 +96,7 @@ class _PreconditionerRecordingSpec(WeightMatrixSpec):
 def test_hybrid_spec_roundtrips_json(incoherence_spec: HadamardSpec | KroneckerSpec | None) -> None:
     spec = HybridSpec(
         quantization_spec=FullPrecisionSpec(),
-        adapter_spec=LowRankSpec(rank=2),
+        adapter_spec=FullPrecisionSpec(),
         incoherence_spec=incoherence_spec,
     )
 
@@ -271,7 +271,7 @@ def test_hybrid_transposed_dot_matches_original_weights() -> None:
 def test_hybrid_transposed_dot_rejects_adapters() -> None:
     weights = _weights()
     matrix = HybridSpec(
-        quantization_spec=LowRankSpec(rank=1),
+        quantization_spec=IntSpec(bits=4, group_size=32),
         adapter_spec=FullPrecisionSpec(),
         incoherence_spec=HadamardSpec(32),
     ).compress(weights, key=jax.random.key(2), sharding_config=make_test_sharding_config())
@@ -284,7 +284,7 @@ def test_hybrid_transposed_dot_rejects_adapters() -> None:
 def test_hybrid_adapter_compresses_residual_with_original_input_and_transformed_output_basis() -> None:
     weights = _weights()
     matrix = HybridSpec(
-        quantization_spec=LowRankSpec(rank=1),
+        quantization_spec=IntSpec(bits=4, group_size=32),
         adapter_spec=FullPrecisionSpec(),
         incoherence_spec=HadamardSpec(32),
     ).compress(weights, key=jax.random.key(3), sharding_config=make_test_sharding_config())
@@ -308,7 +308,7 @@ def test_hybrid_adapter_compresses_residual_with_original_input_and_transformed_
 def test_hybrid_adapter_dot_matches_original_weights() -> None:
     weights = _weights()
     matrix = HybridSpec(
-        quantization_spec=LowRankSpec(rank=1),
+        quantization_spec=IntSpec(bits=4, group_size=32),
         adapter_spec=FullPrecisionSpec(),
         incoherence_spec=HadamardSpec(32),
     ).compress(weights, key=jax.random.key(4), sharding_config=make_test_sharding_config())
