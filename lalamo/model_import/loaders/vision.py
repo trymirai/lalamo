@@ -89,6 +89,8 @@ def load_qwen3_5_vision_encoder(
     module: VisionEncoder,
     weights_dict: Mapping[str, Array],
 ) -> VisionEncoder:
+    if module.merger_norm is None:
+        raise ValueError("Qwen vision requires merger normalization.")
     path = ParameterPath("model.visual")
     if "vision_tower.patch_embed.proj.weight" in weights_dict:
         path = ParameterPath("vision_tower")

@@ -11,7 +11,10 @@ from lalamo.modules.mlp import UngatedMLPConfig
 from lalamo.modules.normalization import NormalizationConfig, UpcastMode
 from lalamo.modules.token_mixers.attention import AttentionConfig
 from lalamo.modules.vision import (
+    AxisOrder,
     ImagePreprocessingConfig,
+    ImageResizeConfig,
+    ImageSolidBackgroundConfig,
     InterpolatedPositionEmbeddingConfig,
     VisionEncoderConfig,
     VisionLayerConfig,
@@ -62,6 +65,7 @@ class HFQwen35VisionConfig:
             has_biases=True,
         )
         layer_config = VisionLayerConfig(
+            has_layer_scale=False,
             pre_attention_norm_config=layer_norm_config,
             attention_config=AttentionConfig(
                 qkvg_projection_config=linear_config,
@@ -89,10 +93,21 @@ class HFQwen35VisionConfig:
         )
         return VisionEncoderConfig(
             patch_embedding_config=linear_config,
+            has_patch_embedding_biases=True,
+            has_class_token=False,
+            pre_encoder_norm_config=None,
+            merger_hidden_dim=self.hidden_size * self.spatial_merge_size**2,
             position_embedding_config=InterpolatedPositionEmbeddingConfig(
                 num_positions=self.num_position_embeddings,
+                align_corners=True,
             ),
-            rope_config=VisionRoPEConfig(base=rope_base, head_dim=head_dim),
+            rope_config=VisionRoPEConfig(
+                base=rope_base,
+                head_dim=head_dim,
+                axis_order=AxisOrder.HEIGHT_WIDTH,
+                interleaved=False,
+                position_offset=0,
+            ),
             layer_configs=(layer_config,) * self.depth,
             merger_norm_config=layer_norm_config,
             # Unlike the blocks, the merger uses the exact (erf) GELU: torch.nn.GELU().
@@ -144,8 +159,8 @@ class HFQwen35ImageProcessorConfig:
         ):
             raise ValueError("Preprocessor and vision tower disagree on patch dimensions.")
         return ImagePreprocessingConfig(
-            min_pixels=self.size.shortest_edge,
-            max_pixels=self.size.longest_edge,
+            image_size_config=ImageResizeConfig(min_pixels=self.size.shortest_edge, max_pixels=self.size.longest_edge),
+            alpha_background_config=ImageSolidBackgroundConfig(color=(255, 255, 255)),
             image_mean=self.image_mean,
             image_std=self.image_std,
         )

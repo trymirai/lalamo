@@ -44,12 +44,15 @@ class PositionalEmbeddings(Exportable, eqx.Module):
     cosines: Float[Array, "*batch tokens head_channels"]
     sines: Float[Array, "*batch tokens head_channels"]
 
+    interleaved: bool = eqx.field(static=True, default=False)
+
     def astype(self, dtype: DTypeLike | None) -> "PositionalEmbeddings":
         if dtype is None:
             return self
         return PositionalEmbeddings(
             cosines=self.cosines.astype(dtype),
             sines=self.sines.astype(dtype),
+            interleaved=self.interleaved,
         )
 
     @property
@@ -67,8 +70,11 @@ class PositionalEmbeddings(Exportable, eqx.Module):
         cosines = self.cosines
         sines = self.sines
         rotated = heads[..., :head_dim]
-        half_dim = head_dim // 2
-        rotated_half = jnp.concatenate((-rotated[..., half_dim:], rotated[..., :half_dim]), axis=-1)
+        if self.interleaved:
+            rotated_half = jnp.stack((-rotated[..., 1::2], rotated[..., ::2]), axis=-1).reshape(rotated.shape)
+        else:
+            half_dim = head_dim // 2
+            rotated_half = jnp.concatenate((-rotated[..., half_dim:], rotated[..., :half_dim]), axis=-1)
         rotated = rotated * cosines + rotated_half * sines
         if heads.shape[-1] == head_dim:
             return rotated
