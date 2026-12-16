@@ -95,14 +95,20 @@ class HybridSpec(WeightMatrixSpec):
         else:
             adapter = None
 
+        if processor is not None:
+            # Expert modules slice and vmap every array along their component axes, so the signs share their sharding.
+            components = weights.shape[:-2]
+            partition = Layout.OUTPUT_INPUT.weight_partition(len(components), is_sharded=is_sharded)
+            signs_sharding = sharding_config.resolve_sharding((*partition[: len(components)], None))
+            processor = processor.with_components(components, signs_sharding)
+
         return HybridMatrix(
             spec=self,
             sharding_config=sharding_config,
             is_sharded=is_sharded,
             quantized=quantized,
             adapter=adapter,
-            # Expert modules slice and vmap every array along their component axes.
-            incoherence_signs=None if processor is None else processor.with_components(weights.shape[:-2]),
+            incoherence_signs=processor,
         )
 
 

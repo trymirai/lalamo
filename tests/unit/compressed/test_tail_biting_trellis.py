@@ -1,8 +1,11 @@
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from lalamo.compressed.hybrid import HybridMatrix, HybridSpec
+from lalamo.compressed.incoherence import PackedHadamardSpec
 from lalamo.compressed.output_stack import OutputStackMatrix, OutputStackPart, OutputStackSpec
 from lalamo.compressed.tail_biting_trellis import CODES, TailBitingTrellisMatrix, TailBitingTrellisSpec, decode_tiles
 from lalamo.exportable import ExportResults
@@ -47,18 +50,45 @@ def hadamard(block: int) -> np.ndarray:
     return (1.0 - 2.0 * (np.bitwise_count(indices[:, None] & indices) & 1)) / np.sqrt(block)
 
 
-def load(
-    spec: TailBitingTrellisSpec, arrays: dict[str, np.ndarray], *, saved_dtype: str = "float32"
-) -> TailBitingTrellisMatrix:
+def hybrid_spec(
+    bits_per_weight: tuple[float, ...], code_scales: tuple[float, ...], *, input_block: int = 128
+) -> HybridSpec:
+    return HybridSpec(
+        quantization_spec=TailBitingTrellisSpec(bits_per_weight, code_scales),
+        adapter_spec=None,
+        incoherence_spec=PackedHadamardSpec(input_block),
+    )
+
+
+def load(spec: HybridSpec, arrays: dict[str, np.ndarray], *, saved_dtype: str = "float32") -> HybridMatrix:
     # Through the saved format, as a checkpoint loads: a plain matrix for one code, an expert stack for several.
-    *stack, rows = arrays["row_scales"].shape
+    *stack, rows = arrays["quantized.row_scales"].shape
     template = EmptyInitializer(None, make_test_sharding_config()).weight_matrix(
-        rows, arrays["input_signs"].shape[-1] * 32, *stack
+        rows, arrays["incoherence_signs.input_signs"].shape[-1] * 32, *stack
     )
     saved = {name: jnp.asarray(array) for name, array in arrays.items()}
-    matrix = template.load_exported(ExportResults(saved, {"spec": spec.to_json(), "dtype": saved_dtype}))
-    assert isinstance(matrix, TailBitingTrellisMatrix)
+    metadata = {
+        "spec": spec.to_json(),
+        "quantized.spec": spec.quantization_spec.to_json(),
+        "quantized.dtype": saved_dtype,
+    }
+    matrix = template.load_exported(ExportResults(saved, metadata))
+    assert isinstance(matrix, HybridMatrix) and isinstance(matrix.quantized, TailBitingTrellisMatrix)
     return matrix
+
+
+def reference_matrix(bits: float, code_scale_bits: int, *, saved_dtype: str = "float32") -> HybridMatrix:
+    # A 128 x 128 matrix of 64 copies of the reference tile.
+    return load(
+        hybrid_spec((bits,), (f32_bits(code_scale_bits),)),
+        {
+            "quantized.codes": np.tile(xorshift_words(CODES[bits].words), 64),
+            "quantized.row_scales": np.full((128,), np.uint16(0x3555).view(np.float16)),
+            "incoherence_signs.input_signs": np.zeros((4,), dtype=np.uint32),
+            "incoherence_signs.output_signs": np.zeros((4,), dtype=np.uint32),
+        },
+        saved_dtype=saved_dtype,
+    )
 
 
 @pytest.mark.parametrize("bits", CODES)
@@ -70,17 +100,8 @@ def test_tiles_and_weights_match_the_reference_vectors(bits: float) -> None:
     assert values.astype(np.int64).sum() == total
     assert int((np.arange(1, 257, dtype=np.uint64) * values).sum() % 2**32) == check
 
-    # A 128 x 128 matrix of 64 copies of the tile: its first row starts with the tile's first row.
-    matrix = load(
-        TailBitingTrellisSpec(128, 128, (bits,), (f32_bits(code_scale_bits),)),
-        {
-            "codes": np.tile(tile, 64),
-            "row_scales": np.full((128,), np.uint16(0x3555).view(np.float16)),
-            "input_signs": np.zeros((4,), dtype=np.uint32),
-            "output_signs": np.zeros((4,), dtype=np.uint32),
-        },
-    )
-    weights = np.asarray(matrix.rotated_weights(), dtype=np.float32)
+    # The first row of the matrix starts with the tile's first row.
+    weights = np.asarray(reference_matrix(bits, code_scale_bits).quantized.decompress(), dtype=np.float32)
     np.testing.assert_array_equal(weights[0, :4].view(np.uint32), np.asarray(first_weights, dtype=np.uint32))
 
 
@@ -89,39 +110,42 @@ def test_expert_stack_rotates_exports_and_reloads() -> None:
     rows, columns = 256, 512
     count, tiles = len(bits_per_weight), (rows // 16) * (columns // 16)
     generator = np.random.default_rng(0)
-    spec = TailBitingTrellisSpec(
-        512, 128, bits_per_weight, tuple(f32_bits(0x3C99E99B + index) for index in range(count))
-    )
+    spec = hybrid_spec(bits_per_weight, tuple(f32_bits(0x3C99E99B + index) for index in range(count)), input_block=512)
     saved = {
-        "codes": generator.integers(
+        "quantized.codes": generator.integers(
             2**32, size=sum(tiles * CODES[bits].words for bits in bits_per_weight), dtype=np.uint32
         ),
-        "row_scales": generator.uniform(0.5, 1, size=(count, rows)).astype(np.float16),
-        "input_signs": generator.integers(2**32, size=(count, columns // 32), dtype=np.uint32),
-        "output_signs": generator.integers(2**32, size=(count, rows // 32), dtype=np.uint32),
+        "quantized.row_scales": generator.uniform(0.5, 1, size=(count, rows)).astype(np.float16),
+        "incoherence_signs.input_signs": generator.integers(2**32, size=(count, columns // 32), dtype=np.uint32),
+        "incoherence_signs.output_signs": generator.integers(2**32, size=(count, rows // 32), dtype=np.uint32),
     }
     stack = load(spec, saved)
     config = stack.sharding_config
     decoded = np.asarray(stack.decompress(), dtype=np.float64)
 
     # W = diag(output_signs) H_out W~ H_in diag(input_signs) with explicit block-diagonal Hadamard matrices.
-    rotated = np.asarray(stack.rotated_weights(), dtype=np.float64)
+    rotated = np.asarray(stack.quantized.decompress(), dtype=np.float64)
     input_rotation = np.kron(np.eye(columns // 512), hadamard(512))
     output_rotation = np.kron(np.eye(rows // 128), hadamard(128))
     for expert in range(len(bits_per_weight)):
-        input_flags = (np.asarray(stack.input_signs)[expert][:, None] >> np.arange(32, dtype=np.uint32)) & 1
-        output_flags = (np.asarray(stack.output_signs)[expert][:, None] >> np.arange(32, dtype=np.uint32)) & 1
+        input_words, output_words = (saved[f"incoherence_signs.{axis}_signs"][expert] for axis in ("input", "output"))
+        input_flags = (input_words[:, None] >> np.arange(32, dtype=np.uint32)) & 1
+        output_flags = (output_words[:, None] >> np.arange(32, dtype=np.uint32)) & 1
         reference = output_rotation @ rotated[expert] @ input_rotation
         reference = (1 - 2.0 * output_flags.reshape(-1))[:, None] * reference * (1 - 2.0 * input_flags.reshape(-1))
         np.testing.assert_allclose(decoded[expert], reference, atol=1e-5)
 
+    # Loading a model traces export to list the arrays it expects.
+    traced = eqx.filter_eval_shape(lambda matrix: matrix.export().arrays, stack)
+    assert set(traced) == set(saved)
     exported = stack.export()
     assert exported.metadata["spec"] == spec.to_json()
     assert set(exported.arrays) == set(saved)
     for name, array in saved.items():
         np.testing.assert_array_equal(exported.arrays[name], array)
+        assert traced[name].shape == array.shape
     restored = EmptyInitializer(None, config).weight_matrix(rows, columns, count).load_exported(exported)
-    assert isinstance(restored, TailBitingTrellisMatrix)
+    assert isinstance(restored, HybridMatrix)
     np.testing.assert_array_equal(restored.decompress(), decoded.astype(np.float32))
 
     # Vmapped directly over the sharded expert stack (as MixtureOfExperts runs it).
@@ -131,18 +155,9 @@ def test_expert_stack_rotates_exports_and_reloads() -> None:
     np.testing.assert_allclose(outputs, decoded @ np.asarray(vector), atol=1e-4)
 
     # Mixed output stack (trellis + full-precision) and explicit template dtype on reload.
-    trellis = load(
-        TailBitingTrellisSpec(128, 128, (3.0,), (f32_bits(0x3CAB35F1),)),
-        {
-            "codes": np.tile(xorshift_words(CODES[3.0].words), 64),
-            "row_scales": np.full((128,), np.uint16(0x3555).view(np.float16)),
-            "input_signs": np.zeros((4,), dtype=np.uint32),
-            "output_signs": np.zeros((4,), dtype=np.uint32),
-        },
-        saved_dtype="bfloat16",
-    )
+    trellis = reference_matrix(3.0, 0x3CAB35F1, saved_dtype="bfloat16")
     explicit = EmptyInitializer(jnp.float32, config).weight_matrix(128, 128).load_exported(trellis.export())
-    assert isinstance(explicit, TailBitingTrellisMatrix) and explicit.dtype == jnp.float32
+    assert isinstance(explicit, HybridMatrix) and explicit.dtype == jnp.float32
     dense = FullPrecisionSpec().compress(jnp.ones((64, 128), dtype=jnp.float32) * 0.1, sharding_config=config)
     parts = (explicit, dense)
     output_stack = OutputStackMatrix(

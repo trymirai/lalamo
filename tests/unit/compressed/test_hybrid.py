@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from math import prod
 
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import pytest
@@ -143,6 +144,9 @@ def test_hybrid_restores_component_axes_of_stored_input_signs() -> None:
         key=jax.random.key(0),
         sharding_config=make_test_sharding_config(),
     )
+    # Loading a model traces export to list the arrays it expects.
+    traced = eqx.filter_eval_shape(lambda matrix: matrix.export().arrays, original)
+    assert traced["incoherence_signs.input_signs"].shape == (64,)
     exported = original.export()
     assert exported.arrays["incoherence_signs.input_signs"].shape == (64,)
     assert exported.arrays["incoherence_signs.output_signs"].shape == (2, 32)
