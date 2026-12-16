@@ -1,6 +1,6 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
-from itertools import accumulate, pairwise
+from itertools import pairwise
 
 import equinox as eqx
 from jax import numpy as jnp
@@ -9,14 +9,14 @@ from jaxtyping import Array, Float
 from lalamo.exportable import Exportable
 from lalamo.initializer import Initializer
 from lalamo.module import Keychain, LalamoConfig, LalamoModule
+from lalamo.modules.activations import GELU
+from lalamo.modules.linear import LinearConfig
 from lalamo.modules.mlp import UngatedMLP, UngatedMLPConfig
-from lalamo.modules.normalization import Normalization, NormalizationConfig
+from lalamo.modules.normalization import Normalization, NormalizationConfig, UpcastMode
 from lalamo.modules.rope import PositionalEmbeddings
 from lalamo.modules.token_mixer import MixerForwardPassConfig
 from lalamo.modules.token_mixers.attention import Attention, AttentionConfig
 from lalamo.modules.utils import call_vmapped
-
-from .image_grid import ImageGrid
 
 __all__ = [
     "VisionLayer",
@@ -44,48 +44,52 @@ class VisionLayerResult(Exportable, eqx.Module):
 class VisionLayerConfig(LalamoConfig):
     """Pre-norm transformer block: ``x + attn(norm(x))``, then ``x + mlp(norm(x))``."""
 
-    pre_attention_norm_config: NormalizationConfig
-    attention_config: AttentionConfig
-    pre_mlp_norm_config: NormalizationConfig
-    mlp_config: UngatedMLPConfig
-    has_layer_scale: bool
+    num_heads: int
+    epsilon: float
+    activation: GELU
 
-    def __post_init__(self) -> None:
-        config = self.attention_config
-        if (
-            config.is_causal
-            or config.num_groups != config.num_heads
-            or config.has_gate
-            or config.has_sinks
-            or config.normalize_values
-            or config.is_kv_sharing
-            or any(
-                value is not None
-                for value in (
-                    config.query_norm_config,
-                    config.key_norm_config,
-                    config.scale,
-                    config.sliding_window_size,
-                    config.logit_soft_cap,
-                )
-            )
-        ):
-            raise ValueError("Vision requires plain bidirectional multi-head attention.")
+    @property
+    def norm_config(self) -> NormalizationConfig:
+        # torch.nn.LayerNorm: mean-centred, learned scale and bias, computed in float32.
+        return NormalizationConfig(
+            epsilon=self.epsilon,
+            scale_offset=None,
+            upcast_mode=UpcastMode.FULL_LAYER,
+            subtract_mean=True,
+            has_biases=True,
+        )
 
     def init(self, initializer: Initializer, model_dim: int, hidden_dim: int) -> "VisionLayer":
-        attention_scale = mlp_scale = None
-        if self.has_layer_scale:
-            attention_scale = initializer.ones((model_dim,))
-            mlp_scale = initializer.ones((model_dim,))
+        linear = LinearConfig()
+        attention = AttentionConfig(
+            qkvg_projection_config=linear,
+            out_projection_config=linear,
+            query_norm_config=None,
+            key_norm_config=None,
+            num_heads=self.num_heads,
+            num_groups=self.num_heads,
+            head_dim=model_dim // self.num_heads,
+            is_causal=False,
+            scale=None,
+            sliding_window_size=None,
+            logit_soft_cap=None,
+            has_sinks=False,
+            has_qkvg_biases=True,
+            has_out_biases=True,
+        )
+        mlp = UngatedMLPConfig(
+            linear_config=linear,
+            activation=self.activation,
+            has_up_biases=True,
+            has_down_biases=True,
+        )
         return VisionLayer(
-            attention_scale=attention_scale,
-            mlp_scale=mlp_scale,
             config=self,
             sharding_config=initializer.sharding_config,
-            pre_attention_norm=self.pre_attention_norm_config.init(initializer, model_dim),
-            attention=self.attention_config.init(initializer, model_dim),
-            pre_mlp_norm=self.pre_mlp_norm_config.init(initializer, model_dim),
-            mlp=self.mlp_config.init(initializer, model_dim, hidden_dim, model_dim),
+            pre_attention_norm=self.norm_config.init(initializer, model_dim),
+            attention=attention.init(initializer, model_dim),
+            pre_mlp_norm=self.norm_config.init(initializer, model_dim),
+            mlp=mlp.init(initializer, model_dim, hidden_dim, model_dim),
         )
 
 
@@ -94,30 +98,21 @@ class VisionLayer(LalamoModule[VisionLayerConfig]):
     attention: Attention
     pre_mlp_norm: Normalization
     mlp: UngatedMLP
-    attention_scale: Float[Array, " channels"] | None
-    mlp_scale: Float[Array, " channels"] | None
 
     @eqx.filter_jit
     def __call__(
         self,
         inputs: Float[Array, "tokens channels"],
         positional_embeddings: PositionalEmbeddings,
-        grids: Sequence[ImageGrid],
+        frame_bounds: Sequence[int],
         forward_pass_config: MixerForwardPassConfig,
         *,
-        has_class_token: bool = False,
         return_activation_trace: bool = False,
         keychain: Keychain,
     ) -> VisionLayerResult:
         attention_keychain, mlp_keychain = keychain.split()
 
         pre_attention_norm = call_vmapped(self.pre_attention_norm, inputs)
-        frame_bounds = tuple(
-            accumulate(
-                (grid.patches_per_frame + int(has_class_token) for grid in grids for _ in range(grid.num_frames)),
-                initial=0,
-            ),
-        )
         attention = jnp.concatenate(
             [
                 self.attention(
@@ -125,7 +120,6 @@ class VisionLayer(LalamoModule[VisionLayerConfig]):
                     PositionalEmbeddings(
                         cosines=positional_embeddings.cosines[start:end],
                         sines=positional_embeddings.sines[start:end],
-                        interleaved=positional_embeddings.interleaved,
                     ),
                     forward_pass_config=forward_pass_config,
                     keychain=frame_keychain,
@@ -138,8 +132,6 @@ class VisionLayer(LalamoModule[VisionLayerConfig]):
             ],
             axis=0,
         )
-        if self.attention_scale is not None:
-            attention = attention * self.attention_scale
         mlp_inputs = inputs + attention
 
         pre_mlp_norm = call_vmapped(self.pre_mlp_norm, mlp_inputs)
@@ -149,8 +141,6 @@ class VisionLayer(LalamoModule[VisionLayerConfig]):
             forward_pass_config=forward_pass_config.matmul_config,
             keychain=mlp_keychain,
         )
-        if self.mlp_scale is not None:
-            mlp = mlp * self.mlp_scale
         outputs = mlp_inputs + mlp
 
         if return_activation_trace:

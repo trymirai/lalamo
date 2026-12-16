@@ -1,6 +1,5 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
-from enum import Enum
 
 import numpy as np
 from jax import numpy as jnp
@@ -11,21 +10,15 @@ from lalamo.utils.registry_abc import RegistryABC
 
 from .image_grid import ImageGrid
 
-__all__ = ["AxisOrder", "VisionRoPEConfig"]
-
-
-class AxisOrder(Enum):
-    HEIGHT_WIDTH = "HeightWidth"
-    WIDTH_HEIGHT = "WidthHeight"
+__all__ = ["VisionRoPEConfig"]
 
 
 @dataclass(frozen=True)
 class VisionRoPEConfig(LalamoConfig, RegistryABC):
+    """2D RoPE: the first half of each head rotates with the patch row, the second half with the column."""
+
     base: float
     head_dim: int
-    axis_order: AxisOrder
-    interleaved: bool
-    position_offset: int
 
     def __post_init__(self) -> None:
         # Two axes, each made of (cos, sin) pairs.
@@ -42,26 +35,21 @@ class VisionRoPEConfig(LalamoConfig, RegistryABC):
         # Frames of a clip share the spatial layout, so their coordinates simply repeat.
         coordinates = []
         for grid in grids:
-            patches = grid.patch_coordinates(spatial_merge_size) + self.position_offset
+            patches = grid.patch_coordinates(spatial_merge_size)
             if has_class_token:
-                patches = np.pad(patches, ((0, 0), (1, 0)))
+                patches = np.pad(patches + 1, ((0, 0), (1, 0)))
             coordinates.append(np.tile(patches, (1, grid.num_frames)))
-        first, second = np.concatenate(coordinates, axis=1)
-        if self.axis_order is AxisOrder.WIDTH_HEIGHT:
-            first, second = second, first
+        rows, cols = np.concatenate(coordinates, axis=1)
 
         axis_dim = self.head_dim // 2
         # Keep the frequencies in float32, matching HF's inv_freq buffer.
         inverse_frequencies = 1.0 / (self.base ** (jnp.arange(0, axis_dim, 2, dtype=jnp.float32) / axis_dim))
         frequencies = jnp.concatenate(
             [
-                jnp.outer(jnp.asarray(first, dtype=jnp.float32), inverse_frequencies),
-                jnp.outer(jnp.asarray(second, dtype=jnp.float32), inverse_frequencies),
+                jnp.outer(jnp.asarray(rows, dtype=jnp.float32), inverse_frequencies),
+                jnp.outer(jnp.asarray(cols, dtype=jnp.float32), inverse_frequencies),
             ],
             axis=-1,
         )
-        if self.interleaved:
-            angles = jnp.repeat(frequencies, 2, axis=-1)
-        else:
-            angles = jnp.concatenate([frequencies, frequencies], axis=-1)
-        return PositionalEmbeddings(cosines=jnp.cos(angles), sines=jnp.sin(angles), interleaved=self.interleaved)
+        angles = jnp.concatenate([frequencies, frequencies], axis=-1)
+        return PositionalEmbeddings(cosines=jnp.cos(angles), sines=jnp.sin(angles))

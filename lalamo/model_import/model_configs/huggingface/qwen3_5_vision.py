@@ -8,15 +8,9 @@ import cattrs
 from lalamo.modules.activations import GELU
 from lalamo.modules.linear import LinearConfig
 from lalamo.modules.mlp import UngatedMLPConfig
-from lalamo.modules.normalization import NormalizationConfig, UpcastMode
-from lalamo.modules.token_mixers.attention import AttentionConfig
 from lalamo.modules.vision import (
-    AxisOrder,
-    ImagePreprocessingConfig,
-    ImageResizeConfig,
-    ImageSolidBackgroundConfig,
     InterpolatedPositionEmbeddingConfig,
-    RgbColor,
+    QwenImagePreprocessingConfig,
     VisionEncoderConfig,
     VisionLayerConfig,
     VisionRoPEConfig,
@@ -51,66 +45,25 @@ class HFQwen35VisionConfig:
             raise ValueError("hidden_size must be divisible by num_heads.")
 
     def to_vision_encoder_config(self) -> VisionEncoderConfig:
-        # HF's LayerNorm epsilon and default axial RoPE base.
-        layer_norm_epsilon = 1e-6
-        rope_base = 10_000.0
-
         head_dim = self.hidden_size // self.num_heads
         linear_config = LinearConfig()
-        # torch.nn.LayerNorm: mean-centred, learned scale and bias, computed in float32.
-        layer_norm_config = NormalizationConfig(
-            epsilon=layer_norm_epsilon,
-            scale_offset=None,
-            upcast_mode=UpcastMode.FULL_LAYER,
-            subtract_mean=True,
-            has_biases=True,
-        )
         layer_config = VisionLayerConfig(
-            has_layer_scale=False,
-            pre_attention_norm_config=layer_norm_config,
-            attention_config=AttentionConfig(
-                qkvg_projection_config=linear_config,
-                out_projection_config=linear_config,
-                query_norm_config=None,
-                key_norm_config=None,
-                num_heads=self.num_heads,
-                num_groups=self.num_heads,
-                head_dim=head_dim,
-                is_causal=False,
-                scale=None,
-                sliding_window_size=None,
-                logit_soft_cap=None,
-                has_sinks=False,
-                has_qkvg_biases=True,
-                has_out_biases=True,
-            ),
-            pre_mlp_norm_config=layer_norm_config,
-            mlp_config=UngatedMLPConfig(
-                linear_config=linear_config,
-                activation=GELU(approximate=True),
-                has_up_biases=True,
-                has_down_biases=True,
-            ),
+            num_heads=self.num_heads,
+            epsilon=1e-6,
+            activation=GELU(approximate=True),
         )
         return VisionEncoderConfig(
             patch_embedding_config=linear_config,
             has_patch_embedding_biases=True,
             has_class_token=False,
             pre_encoder_norm_config=None,
-            merger_hidden_dim=self.hidden_size * self.spatial_merge_size**2,
             position_embedding_config=InterpolatedPositionEmbeddingConfig(
                 num_positions=self.num_position_embeddings,
                 align_corners=True,
             ),
-            rope_config=VisionRoPEConfig(
-                base=rope_base,
-                head_dim=head_dim,
-                axis_order=AxisOrder.HEIGHT_WIDTH,
-                interleaved=False,
-                position_offset=0,
-            ),
+            rope_config=VisionRoPEConfig(base=10_000.0, head_dim=head_dim),
             layer_configs=(layer_config,) * self.depth,
-            merger_norm_config=layer_norm_config,
+            merger_norm_config=layer_config.norm_config,
             # Unlike the blocks, the merger uses the exact (erf) GELU: torch.nn.GELU().
             merger_mlp_config=UngatedMLPConfig(
                 linear_config=linear_config,
@@ -152,16 +105,16 @@ class HFQwen35ImageProcessorConfig:
         with Path(json_path).open() as config_file:
             return cls._converter.structure(json.load(config_file), cls)
 
-    def to_image_preprocessing_config(self, encoder_config: VisionEncoderConfig) -> ImagePreprocessingConfig:
+    def to_image_preprocessing_config(self, encoder_config: VisionEncoderConfig) -> QwenImagePreprocessingConfig:
         if (self.patch_size, self.temporal_patch_size, self.merge_size) != (
             encoder_config.patch_size,
             encoder_config.temporal_patch_size,
             encoder_config.spatial_merge_size,
         ):
             raise ValueError("Preprocessor and vision tower disagree on patch dimensions.")
-        return ImagePreprocessingConfig(
-            image_size_config=ImageResizeConfig(min_pixels=self.size.shortest_edge, max_pixels=self.size.longest_edge),
-            alpha_background_config=ImageSolidBackgroundConfig(color=RgbColor(red=255, green=255, blue=255)),
+        return QwenImagePreprocessingConfig(
+            min_pixels=self.size.shortest_edge,
+            max_pixels=self.size.longest_edge,
             image_mean=self.image_mean,
             image_std=self.image_std,
         )

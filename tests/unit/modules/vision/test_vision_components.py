@@ -64,7 +64,7 @@ def test_layer(grids: tuple[ImageGrid, ...]) -> None:
     result = encoder.layers[1](
         hidden_states,
         embeddings,
-        grids,
+        tuple(hf_cu_seqlens(grids).tolist()),
         MixerForwardPassConfig(attention_implementation=AttentionImplementation.XLA),
         keychain=keychain(),
     )
