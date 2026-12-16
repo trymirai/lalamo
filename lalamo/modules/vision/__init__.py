@@ -2,6 +2,7 @@ from .image_background import (
     ImageAlphaBackgroundConfig,
     ImageCheckerboardBackgroundConfig,
     ImageSolidBackgroundConfig,
+    RgbColor,
 )
 from .image_grid import ImageGrid
 from .image_preprocessing import ImagePreprocessingConfig, PreprocessedImages
@@ -25,6 +26,7 @@ __all__ = [
     "InterpolatedPositionEmbedding",
     "InterpolatedPositionEmbeddingConfig",
     "PreprocessedImages",
+    "RgbColor",
     "VisionConfig",
     "VisionEncoder",
     "VisionEncoderActivationTrace",

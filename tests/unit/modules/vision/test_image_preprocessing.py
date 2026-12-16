@@ -12,6 +12,7 @@ from lalamo.modules.vision import (
     ImageResizeConfig,
     ImageResizePaddingConfig,
     ImageSolidBackgroundConfig,
+    RgbColor,
 )
 
 from .common import TINY_ENCODER_CONFIG
@@ -23,7 +24,7 @@ ENCODER_CONFIG = replace(
 SIZE = ImageResizeConfig(min_pixels=65_536, max_pixels=1_048_576)
 CONFIG = ImagePreprocessingConfig(
     image_size_config=SIZE,
-    alpha_background_config=ImageSolidBackgroundConfig(color=(255, 255, 255)),
+    alpha_background_config=ImageSolidBackgroundConfig(color=RgbColor(red=255, green=255, blue=255)),
     image_mean=(0.5, 0.5, 0.5),
     image_std=(0.5, 0.5, 0.5),
 )
@@ -76,7 +77,11 @@ def test_checkerboard_and_padding_before_normalization() -> None:
     config = replace(
         CONFIG,
         image_size_config=ImageResizePaddingConfig(padding_value=-1.0),
-        alpha_background_config=ImageCheckerboardBackgroundConfig(cell_size=8, light_value=204, dark_value=153),
+        alpha_background_config=ImageCheckerboardBackgroundConfig(
+            cell_size=8,
+            light=RgbColor(red=204, green=204, blue=204),
+            dark=RgbColor(red=153, green=153, blue=153),
+        ),
     )
     encoder = replace(ENCODER_CONFIG, temporal_patch_size=1)
     image = Image.new("RGBA", (17, 9), (0, 0, 0, 0))

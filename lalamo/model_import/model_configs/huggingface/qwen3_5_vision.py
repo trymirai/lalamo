@@ -16,6 +16,7 @@ from lalamo.modules.vision import (
     ImageResizeConfig,
     ImageSolidBackgroundConfig,
     InterpolatedPositionEmbeddingConfig,
+    RgbColor,
     VisionEncoderConfig,
     VisionLayerConfig,
     VisionRoPEConfig,
@@ -160,7 +161,7 @@ class HFQwen35ImageProcessorConfig:
             raise ValueError("Preprocessor and vision tower disagree on patch dimensions.")
         return ImagePreprocessingConfig(
             image_size_config=ImageResizeConfig(min_pixels=self.size.shortest_edge, max_pixels=self.size.longest_edge),
-            alpha_background_config=ImageSolidBackgroundConfig(color=(255, 255, 255)),
+            alpha_background_config=ImageSolidBackgroundConfig(color=RgbColor(red=255, green=255, blue=255)),
             image_mean=self.image_mean,
             image_std=self.image_std,
         )
