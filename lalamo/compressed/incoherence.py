@@ -6,6 +6,7 @@ from typing import Generic, Literal, Self, TypeVar
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+from einops import rearrange
 from jax.lax import DotAlgorithmPreset
 from jax.sharding import NamedSharding, PartitionSpec
 from jaxtyping import Array, Float, Int, Key, UInt32
@@ -85,7 +86,7 @@ class IncoherenceProcessor(eqx.Module, Generic[SpecT_co]):  # noqa: UP046
     def unprocess_embedding(self, rows: Float[Array, "*batch channels"]) -> Float[Array, "*batch channels"]: ...
 
     @abstractmethod
-    def with_components(self, components: tuple[int, ...], sharding: NamedSharding) -> Self: ...
+    def with_components(self, components: tuple[int, ...]) -> Self: ...
 
     def unprocess_weights(
         self, weights: Float[Array, "*components out_channels in_channels"], sharding_config: ShardingConfig
@@ -99,33 +100,25 @@ def _random_signs(channels: int, key: Key[Array, ""], sharding_config: ShardingC
 
 
 def _pack_signs(signs: Int[Array, "*components channels"]) -> UInt32[Array, "*components words"]:
-    # Sign c is bit c mod 32 of word c / 32; a set bit means -1.
-    flags = (signs < 0).astype(jnp.uint32).reshape(*signs.shape[:-1], -1, 32)
+    flags = rearrange((signs < 0).astype(jnp.uint32), "... (words bits) -> ... words bits", bits=32)
     return (flags << jnp.arange(32, dtype=jnp.uint32)).sum(-1, dtype=jnp.uint32)
 
 
 def _unpack_signs(words: UInt32[Array, "*components words"]) -> Int[Array, "*components channels"]:
     flags = (words[..., None] >> jnp.arange(32, dtype=jnp.uint32)) & 1
-    return 1 - 2 * flags.astype(jnp.int32).reshape(*words.shape[:-1], -1)
-
-
-def _hadamard_transform(inputs: Float[Array, "*batch channels"], block_size: int) -> Float[Array, "*batch channels"]:
-    if block_size in (32, 64, 128):
-        return hadamard_transform(inputs, block_size)
-    blocks = inputs.astype(jnp.float32).reshape(*inputs.shape[:-1], -1, block_size)
-    return kronecker_transform(blocks, jnp.ones((1, 1), jnp.float32)).reshape(inputs.shape).astype(inputs.dtype)
+    return 1 - 2 * rearrange(flags.astype(jnp.int32), "... words bits -> ... (words bits)")
 
 
 def _hadamard_transform_output_axis(
-    inputs: Float[Array, "*components out_channels in_channels"], block_size: int
+    inputs: Float[Array, "*components out_channels in_channels"], block_size: Literal[32, 64, 128]
 ) -> Float[Array, "*components out_channels in_channels"]:
-    return jnp.swapaxes(_hadamard_transform(jnp.swapaxes(inputs, -1, -2), block_size), -1, -2)
+    return jnp.swapaxes(hadamard_transform(jnp.swapaxes(inputs, -1, -2), block_size), -1, -2)
 
 
 def _process_preconditioner_block(
     block: Float[Array, "*components channels channels"] | None,
     signs: Int[Array, " channels"] | None,
-    block_size: int,
+    block_size: Literal[32, 64, 128],
     sharding_config: ShardingConfig,
 ) -> Float[Array, "*components channels channels"] | None:
     if block is None or signs is None:
@@ -133,16 +126,13 @@ def _process_preconditioner_block(
     block = jax.device_put(block, sharding_config.resolve_sharding((None,) * block.ndim))
     signs = jax.device_put(signs, sharding_config.resolve_sharding((None,))).astype(block.dtype)
     signed_block = block * signs[..., None] * signs[None, ...]
-    return _hadamard_transform_output_axis(_hadamard_transform(signed_block, block_size), block_size)
+    return _hadamard_transform_output_axis(hadamard_transform(signed_block, block_size), block_size)
 
 
 @dataclass(frozen=True)
 class HadamardSpec(IncoherenceProcessorSpec):
-    block_size: int = 32
+    block_size: Literal[32, 64, 128] = 32
     processing_mode: IncoherenceProcessingMode = IncoherenceProcessingMode.INPUT_OUTPUT
-
-    def block_size_of(self, *, output: bool) -> int:  # noqa: ARG002
-        return self.block_size
 
     def init(
         self, input_dim: int, output_dim: int, key: Key[Array, ""] | None, sharding_config: ShardingConfig
@@ -162,12 +152,7 @@ class HadamardSpec(IncoherenceProcessorSpec):
 
 @dataclass(frozen=True)
 class PackedHadamardSpec(HadamardSpec):
-    """Saves one bit per sign and every component's signs, instead of int32 signs with one shared input row."""
-
-    output_block_size: int = 128
-
-    def block_size_of(self, *, output: bool) -> int:
-        return self.output_block_size if output else self.block_size
+    """Stores the signs as bits."""
 
 
 class HadamardProcessor(Exportable, IncoherenceProcessor[HadamardSpec]):
@@ -178,10 +163,11 @@ class HadamardProcessor(Exportable, IncoherenceProcessor[HadamardSpec]):
         arrays, metadata = super().export()
         if isinstance(self.spec, PackedHadamardSpec):
             return ExportResults({name: _pack_signs(signs) for name, signs in arrays.items()}, metadata)
-        if self.input_signs is None:
+        if self.input_signs is None or self.input_signs.ndim == 1:
             return ExportResults(arrays, metadata)
+        *_, input_channels = self.input_signs.shape
         replicated = NamedSharding(sharding_of(self.input_signs).mesh, PartitionSpec(*(None,) * self.input_signs.ndim))
-        first_row = with_sharding(self.input_signs, replicated).reshape(-1, self.input_signs.shape[-1])[0]
+        first_row = with_sharding(self.input_signs, replicated).reshape(-1, input_channels)[0]
         return ExportResults({**arrays, "input_signs": first_row}, metadata)
 
     def load_exported(
@@ -193,8 +179,11 @@ class HadamardProcessor(Exportable, IncoherenceProcessor[HadamardSpec]):
         if prefix is None:
             prefix = ParameterPath()
         if isinstance(self.spec, PackedHadamardSpec):
-            paths = [prefix / name for name in ("input_signs", "output_signs") if getattr(self, name) is not None]
-            unpacked: dict[str, Array] = {path: _unpack_signs(exported_data.arrays[path]) for path in paths}
+            unpacked: dict[str, Array] = {
+                prefix / name: _unpack_signs(exported_data.arrays[prefix / name])
+                for name, signs in (("input_signs", self.input_signs), ("output_signs", self.output_signs))
+                if signs is not None
+            }
             return super().load_exported(ExportResults(unpacked, exported_data.metadata), prefix=prefix)
         if self.input_signs is None:
             return super().load_exported(exported_data, prefix=prefix)
@@ -235,23 +224,22 @@ class HadamardProcessor(Exportable, IncoherenceProcessor[HadamardSpec]):
         weights = jax.device_put(weights, sharding_config.resolve_sharding((None,) * weights.ndim))
         if self.input_signs is not None:
             input_signs = self.input_signs.astype(weights.dtype)
-            weights = _hadamard_transform(weights * input_signs[..., None, :], self.spec.block_size_of(output=False))
+            weights = hadamard_transform(weights * input_signs[..., None, :], self.spec.block_size)
         if self.output_signs is not None:
             output_signs = self.output_signs.astype(weights.dtype)
-            weights = _hadamard_transform_output_axis(
-                weights * output_signs[..., None], self.spec.block_size_of(output=True)
-            )
+            weights = _hadamard_transform_output_axis(weights * output_signs[..., None], self.spec.block_size)
         return jax.device_put(weights, input_sharding)
 
     def process_preconditioner(
         self, preconditioner: Preconditioner, sharding_config: ShardingConfig
     ) -> Preconditioner:
+        block_size = self.spec.block_size
         return Preconditioner.init(
             input_block=_process_preconditioner_block(
-                preconditioner.input_block, self.input_signs, self.spec.block_size_of(output=False), sharding_config
+                preconditioner.input_block, self.input_signs, block_size, sharding_config
             ),
             output_block=_process_preconditioner_block(
-                preconditioner.output_block, self.output_signs, self.spec.block_size_of(output=True), sharding_config
+                preconditioner.output_block, self.output_signs, block_size, sharding_config
             ),
         )
 
@@ -262,7 +250,7 @@ class HadamardProcessor(Exportable, IncoherenceProcessor[HadamardSpec]):
             return weights
         input_sharding = sharding_of(weights)
         weights = jax.device_put(weights, sharding_config.resolve_sharding((None,) * weights.ndim))
-        restored = _hadamard_transform(weights, self.spec.block_size_of(output=False))
+        restored = hadamard_transform(weights, self.spec.block_size)
         return jax.device_put(restored * self.input_signs.astype(restored.dtype)[..., None, :], input_sharding)
 
     def unprocess_output_axis(
@@ -272,7 +260,7 @@ class HadamardProcessor(Exportable, IncoherenceProcessor[HadamardSpec]):
             return weights
         input_sharding = sharding_of(weights)
         weights = jax.device_put(weights, sharding_config.resolve_sharding((None,) * weights.ndim))
-        restored = _hadamard_transform_output_axis(weights, self.spec.block_size_of(output=True))
+        restored = _hadamard_transform_output_axis(weights, self.spec.block_size)
         return jax.device_put(restored * self.output_signs.astype(restored.dtype)[..., None], input_sharding)
 
     def input_transform(
@@ -281,7 +269,7 @@ class HadamardProcessor(Exportable, IncoherenceProcessor[HadamardSpec]):
         signs = self.output_signs if transposed else self.input_signs
         if signs is None:
             return vector
-        return _hadamard_transform(vector * signs.astype(vector.dtype), self.spec.block_size_of(output=transposed))
+        return hadamard_transform(vector * signs.astype(vector.dtype), self.spec.block_size)
 
     def output_transform(
         self, vector: Float[Array, "*batch channels"], *, transposed: bool = False
@@ -289,7 +277,7 @@ class HadamardProcessor(Exportable, IncoherenceProcessor[HadamardSpec]):
         signs = self.input_signs if transposed else self.output_signs
         if signs is None:
             return vector
-        transformed = _hadamard_transform(vector, self.spec.block_size_of(output=not transposed))
+        transformed = hadamard_transform(vector, self.spec.block_size)
         return transformed * signs.astype(transformed.dtype)
 
     def unprocess_embedding(self, rows: Float[Array, "*batch channels"]) -> Float[Array, "*batch channels"]:
@@ -297,11 +285,9 @@ class HadamardProcessor(Exportable, IncoherenceProcessor[HadamardSpec]):
             raise ValueError("Hybrid embedding lookup is only supported when input RHT is disabled.")
         return self.output_transform(rows)
 
-    def with_components(self, components: tuple[int, ...], sharding: NamedSharding) -> Self:
+    def with_components(self, components: tuple[int, ...]) -> Self:
         def broadcast(signs: Array | None) -> Array | None:
-            if signs is None:
-                return None
-            return with_sharding(jnp.broadcast_to(signs, (*components, signs.shape[-1])), sharding)
+            return None if signs is None else jnp.broadcast_to(signs, (*components, signs.shape[-1]))
 
         return replace(self, input_signs=broadcast(self.input_signs), output_signs=broadcast(self.output_signs))
 
@@ -422,6 +408,6 @@ class KroneckerProcessor(IncoherenceProcessor[KroneckerSpec]):
             raise ValueError("Hybrid embedding lookup rotates the output axis")
         return self._unrotate(rows)
 
-    def with_components(self, components: tuple[int, ...], sharding: NamedSharding) -> Self:  # noqa: ARG002
+    def with_components(self, components: tuple[int, ...]) -> Self:
         assert not components, "Kronecker rotations are not batched"
         return self
