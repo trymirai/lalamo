@@ -1,6 +1,7 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
 from itertools import pairwise
+from typing import Self
 
 import equinox as eqx
 from jax import numpy as jnp
@@ -44,31 +45,30 @@ class VisionLayerResult(Exportable, eqx.Module):
 class VisionLayerConfig(LalamoConfig):
     """Pre-norm transformer block: ``x + attn(norm(x))``, then ``x + mlp(norm(x))``."""
 
-    num_heads: int
-    epsilon: float
-    activation: GELU
+    pre_attention_norm_config: NormalizationConfig
+    attention_config: AttentionConfig
+    pre_mlp_norm_config: NormalizationConfig
+    mlp_config: UngatedMLPConfig
 
-    @property
-    def norm_config(self) -> NormalizationConfig:
+    @classmethod
+    def vit(cls, *, num_heads: int, head_dim: int, epsilon: float, activation: GELU) -> Self:
         # torch.nn.LayerNorm: mean-centred, learned scale and bias, computed in float32.
-        return NormalizationConfig(
-            epsilon=self.epsilon,
+        norm = NormalizationConfig(
+            epsilon=epsilon,
             scale_offset=None,
             upcast_mode=UpcastMode.FULL_LAYER,
             subtract_mean=True,
             has_biases=True,
         )
-
-    def init(self, initializer: Initializer, model_dim: int, hidden_dim: int) -> "VisionLayer":
         linear = LinearConfig()
         attention = AttentionConfig(
             qkvg_projection_config=linear,
             out_projection_config=linear,
             query_norm_config=None,
             key_norm_config=None,
-            num_heads=self.num_heads,
-            num_groups=self.num_heads,
-            head_dim=model_dim // self.num_heads,
+            num_heads=num_heads,
+            num_groups=num_heads,
+            head_dim=head_dim,
             is_causal=False,
             scale=None,
             sliding_window_size=None,
@@ -79,17 +79,25 @@ class VisionLayerConfig(LalamoConfig):
         )
         mlp = UngatedMLPConfig(
             linear_config=linear,
-            activation=self.activation,
+            activation=activation,
             has_up_biases=True,
             has_down_biases=True,
         )
+        return cls(
+            pre_attention_norm_config=norm,
+            attention_config=attention,
+            pre_mlp_norm_config=norm,
+            mlp_config=mlp,
+        )
+
+    def init(self, initializer: Initializer, model_dim: int, hidden_dim: int) -> "VisionLayer":
         return VisionLayer(
             config=self,
             sharding_config=initializer.sharding_config,
-            pre_attention_norm=self.norm_config.init(initializer, model_dim),
-            attention=attention.init(initializer, model_dim),
-            pre_mlp_norm=self.norm_config.init(initializer, model_dim),
-            mlp=mlp.init(initializer, model_dim, hidden_dim, model_dim),
+            pre_attention_norm=self.pre_attention_norm_config.init(initializer, model_dim),
+            attention=self.attention_config.init(initializer, model_dim),
+            pre_mlp_norm=self.pre_mlp_norm_config.init(initializer, model_dim),
+            mlp=self.mlp_config.init(initializer, model_dim, hidden_dim, model_dim),
         )
 
 

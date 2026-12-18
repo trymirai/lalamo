@@ -19,6 +19,7 @@ class VisionRoPEConfig(LalamoConfig, RegistryABC):
 
     base: float
     head_dim: int
+    position_offset: int
 
     def __post_init__(self) -> None:
         # Two axes, each made of (cos, sin) pairs.
@@ -35,9 +36,9 @@ class VisionRoPEConfig(LalamoConfig, RegistryABC):
         # Frames of a clip share the spatial layout, so their coordinates simply repeat.
         coordinates = []
         for grid in grids:
-            patches = grid.patch_coordinates(spatial_merge_size)
+            patches = grid.patch_coordinates(spatial_merge_size) + self.position_offset
             if has_class_token:
-                patches = np.pad(patches + 1, ((0, 0), (1, 0)))
+                patches = np.pad(patches, ((0, 0), (1, 0)))
             coordinates.append(np.tile(patches, (1, grid.num_frames)))
         rows, cols = np.concatenate(coordinates, axis=1)
 

@@ -50,7 +50,8 @@ class HFQwen35VisionConfig:
     def to_vision_encoder_config(self) -> VisionEncoderConfig:
         head_dim = self.hidden_size // self.num_heads
         linear_config = LinearConfig()
-        layer_config = VisionLayerConfig(
+        layer_config = VisionLayerConfig.vit(
+            head_dim=head_dim,
             num_heads=self.num_heads,
             epsilon=1e-6,
             activation=GELU(approximate=True),
@@ -64,9 +65,9 @@ class HFQwen35VisionConfig:
                 num_positions=self.num_position_embeddings,
                 align_corners=True,
             ),
-            rope_config=VisionRoPEConfig(base=10_000.0, head_dim=head_dim),
+            rope_config=VisionRoPEConfig(base=10_000.0, head_dim=head_dim, position_offset=0),
             layer_configs=(layer_config,) * self.depth,
-            merger_norm_config=layer_config.norm_config,
+            merger_norm_config=layer_config.pre_attention_norm_config,
             # Unlike the blocks, the merger uses the exact (erf) GELU: torch.nn.GELU().
             merger_mlp_config=UngatedMLPConfig(
                 linear_config=linear_config,

@@ -68,7 +68,7 @@ class VisionEncoderConfig(LalamoConfig):
         mismatched_layers = [
             index
             for index, layer_config in enumerate(self.layer_configs)
-            if layer_config.num_heads * self.rope_config.head_dim != self.model_dim
+            if layer_config.attention_config.head_dim != self.rope_config.head_dim
         ]
         if mismatched_layers:
             raise ValueError(f"Attention head_dim differs from RoPE head_dim in layers {mismatched_layers}.")

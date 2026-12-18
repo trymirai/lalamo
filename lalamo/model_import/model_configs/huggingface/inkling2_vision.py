@@ -41,7 +41,8 @@ class HFInkling2VisionConfig:
             raise ValueError("Inkling requires a projector with the merged patch width.")
         head_dim = self.hidden_size // self.num_attention_heads
         gelu = GELU(approximate=False)
-        layer = VisionLayerConfig(
+        layer = VisionLayerConfig.vit(
+            head_dim=head_dim,
             num_heads=self.num_attention_heads,
             epsilon=self.layer_norm_eps,
             activation=gelu,
@@ -61,12 +62,12 @@ class HFInkling2VisionConfig:
                 patch_embedding_config=LinearConfig(),
                 has_patch_embedding_biases=False,
                 has_class_token=True,
-                pre_encoder_norm_config=layer.norm_config,
+                pre_encoder_norm_config=layer.pre_attention_norm_config,
                 position_embedding_config=InterpolatedPositionEmbeddingConfig(
                     num_positions=self.posemb_grid_size**2,
                     align_corners=False,
                 ),
-                rope_config=VisionRoPEConfig(base=10_000.0, head_dim=head_dim),
+                rope_config=VisionRoPEConfig(base=10_000.0, head_dim=head_dim, position_offset=1),
                 layer_configs=(layer,) * self.num_hidden_layers,
                 merger_norm_config=None,
                 merger_mlp_config=UngatedMLPConfig(
