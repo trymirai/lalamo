@@ -9,8 +9,11 @@ from lalamo.modules.activations import GELU
 from lalamo.modules.linear import LinearConfig
 from lalamo.modules.mlp import UngatedMLPConfig
 from lalamo.modules.vision import (
+    ImagePreprocessingConfig,
+    ImageResizeConfig,
+    ImageSolidBackgroundConfig,
     InterpolatedPositionEmbeddingConfig,
-    QwenImagePreprocessingConfig,
+    RgbColor,
     VisionEncoderConfig,
     VisionLayerConfig,
     VisionRoPEConfig,
@@ -105,16 +108,16 @@ class HFQwen35ImageProcessorConfig:
         with Path(json_path).open() as config_file:
             return cls._converter.structure(json.load(config_file), cls)
 
-    def to_image_preprocessing_config(self, encoder_config: VisionEncoderConfig) -> QwenImagePreprocessingConfig:
+    def to_image_preprocessing_config(self, encoder_config: VisionEncoderConfig) -> ImagePreprocessingConfig:
         if (self.patch_size, self.temporal_patch_size, self.merge_size) != (
             encoder_config.patch_size,
             encoder_config.temporal_patch_size,
             encoder_config.spatial_merge_size,
         ):
             raise ValueError("Preprocessor and vision tower disagree on patch dimensions.")
-        return QwenImagePreprocessingConfig(
-            min_pixels=self.size.shortest_edge,
-            max_pixels=self.size.longest_edge,
+        return ImagePreprocessingConfig(
+            image_size_config=ImageResizeConfig(min_pixels=self.size.shortest_edge, max_pixels=self.size.longest_edge),
+            alpha_background_config=ImageSolidBackgroundConfig(color=RgbColor(red=255, green=255, blue=255)),
             image_mean=self.image_mean,
             image_std=self.image_std,
         )

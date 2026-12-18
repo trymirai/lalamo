@@ -1,10 +1,12 @@
-from .image_grid import ImageGrid
-from .image_preprocessing import (
-    ImagePreprocessingConfig,
-    InklingImagePreprocessingConfig,
-    PreprocessedImages,
-    QwenImagePreprocessingConfig,
+from .image_background import (
+    ImageAlphaBackgroundConfig,
+    ImageCheckerboardBackgroundConfig,
+    ImageSolidBackgroundConfig,
+    RgbColor,
 )
+from .image_grid import ImageGrid
+from .image_preprocessing import ImagePreprocessingConfig, PreprocessedImages
+from .image_resize import ImageResizeConfig, ImageResizePaddingConfig, ImageSizeConfig
 from .position_embedding import InterpolatedPositionEmbedding, InterpolatedPositionEmbeddingConfig
 from .vision import VisionConfig
 from .vision_encoder import VisionEncoder, VisionEncoderActivationTrace, VisionEncoderConfig, VisionEncoderResult
@@ -12,13 +14,18 @@ from .vision_layer import VisionLayer, VisionLayerActivationTrace, VisionLayerCo
 from .vision_rope import VisionRoPEConfig
 
 __all__ = [
+    "ImageAlphaBackgroundConfig",
+    "ImageCheckerboardBackgroundConfig",
     "ImageGrid",
     "ImagePreprocessingConfig",
-    "InklingImagePreprocessingConfig",
+    "ImageResizeConfig",
+    "ImageResizePaddingConfig",
+    "ImageSizeConfig",
+    "ImageSolidBackgroundConfig",
     "InterpolatedPositionEmbedding",
     "InterpolatedPositionEmbeddingConfig",
     "PreprocessedImages",
-    "QwenImagePreprocessingConfig",
+    "RgbColor",
     "VisionConfig",
     "VisionEncoder",
     "VisionEncoderActivationTrace",

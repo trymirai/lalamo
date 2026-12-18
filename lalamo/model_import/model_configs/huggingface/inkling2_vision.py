@@ -5,8 +5,11 @@ from lalamo.modules.activations import GELU
 from lalamo.modules.linear import LinearConfig
 from lalamo.modules.mlp import UngatedMLPConfig
 from lalamo.modules.vision import (
-    InklingImagePreprocessingConfig,
+    ImageCheckerboardBackgroundConfig,
+    ImagePreprocessingConfig,
+    ImageResizePaddingConfig,
     InterpolatedPositionEmbeddingConfig,
+    RgbColor,
     VisionConfig,
     VisionEncoderConfig,
     VisionLayerConfig,
@@ -44,7 +47,16 @@ class HFInkling2VisionConfig:
             activation=gelu,
         )
         return VisionConfig(
-            preprocessing_config=InklingImagePreprocessingConfig(image_mean=(0.5,) * 3, image_std=(0.5,) * 3),
+            preprocessing_config=ImagePreprocessingConfig(
+                image_size_config=ImageResizePaddingConfig(padding_value=-1.0),
+                alpha_background_config=ImageCheckerboardBackgroundConfig(
+                    cell_size=8,
+                    light=RgbColor(red=204, green=204, blue=204),
+                    dark=RgbColor(red=153, green=153, blue=153),
+                ),
+                image_mean=(0.5,) * 3,
+                image_std=(0.5,) * 3,
+            ),
             encoder_config=VisionEncoderConfig(
                 patch_embedding_config=LinearConfig(),
                 has_patch_embedding_biases=False,
