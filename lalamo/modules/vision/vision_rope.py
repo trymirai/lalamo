@@ -19,6 +19,7 @@ class VisionRoPEConfig(LalamoConfig, RegistryABC):
 
     base: float
     head_dim: int
+    position_offset: int
 
     def __post_init__(self) -> None:
         # Two axes, each made of (cos, sin) pairs.
@@ -29,12 +30,17 @@ class VisionRoPEConfig(LalamoConfig, RegistryABC):
         self,
         grids: Sequence[ImageGrid],
         spatial_merge_size: int,
+        *,
+        has_class_token: bool = False,
     ) -> PositionalEmbeddings:
         # Frames of a clip share the spatial layout, so their coordinates simply repeat.
-        rows, cols = np.concatenate(
-            [np.tile(grid.patch_coordinates(spatial_merge_size), (1, grid.num_frames)) for grid in grids],
-            axis=1,
-        )
+        coordinates = []
+        for grid in grids:
+            patches = grid.patch_coordinates(spatial_merge_size) + self.position_offset
+            if has_class_token:
+                patches = np.pad(patches, ((0, 0), (1, 0)))
+            coordinates.append(np.tile(patches, (1, grid.num_frames)))
+        rows, cols = np.concatenate(coordinates, axis=1)
 
         axis_dim = self.head_dim // 2
         # Keep the frequencies in float32, matching HF's inv_freq buffer.

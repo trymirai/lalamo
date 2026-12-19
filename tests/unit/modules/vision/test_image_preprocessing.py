@@ -5,7 +5,15 @@ import pytest
 from PIL import Image
 from transformers.models.qwen2_vl.image_processing_pil_qwen2_vl import Qwen2VLImageProcessorPil
 
-from lalamo.modules.vision import ImageGrid, ImagePreprocessingConfig
+from lalamo.modules.vision import (
+    ImageCheckerboardBackgroundConfig,
+    ImageGrid,
+    ImagePreprocessingConfig,
+    ImageResizeConfig,
+    ImageResizePaddingConfig,
+    ImageSolidBackgroundConfig,
+    RgbColor,
+)
 
 from .common import TINY_ENCODER_CONFIG
 
@@ -13,9 +21,10 @@ ENCODER_CONFIG = replace(
     TINY_ENCODER_CONFIG,
     patch_size=16,
 )
+SIZE = ImageResizeConfig(min_pixels=65_536, max_pixels=1_048_576)
 CONFIG = ImagePreprocessingConfig(
-    min_pixels=65_536,
-    max_pixels=1_048_576,
+    image_size_config=SIZE,
+    alpha_background_config=ImageSolidBackgroundConfig(color=RgbColor(red=255, green=255, blue=255)),
     image_mean=(0.5, 0.5, 0.5),
     image_std=(0.5, 0.5, 0.5),
 )
@@ -23,7 +32,7 @@ CONFIG = ImagePreprocessingConfig(
 
 def _hf_processor() -> Qwen2VLImageProcessorPil:
     return Qwen2VLImageProcessorPil(
-        size={"shortest_edge": CONFIG.min_pixels, "longest_edge": CONFIG.max_pixels},
+        size={"shortest_edge": SIZE.min_pixels, "longest_edge": SIZE.max_pixels},
         patch_size=ENCODER_CONFIG.patch_size,
         temporal_patch_size=ENCODER_CONFIG.temporal_patch_size,
         merge_size=ENCODER_CONFIG.spatial_merge_size,
@@ -62,3 +71,25 @@ def test_matches_huggingface(case: tuple[int, int, str]) -> None:
 def test_rejects_extreme_aspect_ratio() -> None:
     with pytest.raises(ValueError, match="Aspect ratio"):
         CONFIG.preprocess([Image.new("RGB", (2010, 10))], ENCODER_CONFIG)
+
+
+def test_checkerboard_and_padding_before_normalization() -> None:
+    config = replace(
+        CONFIG,
+        image_size_config=ImageResizePaddingConfig(padding_value=-1.0),
+        alpha_background_config=ImageCheckerboardBackgroundConfig(
+            cell_size=8,
+            light=RgbColor(red=204, green=204, blue=204),
+            dark=RgbColor(red=153, green=153, blue=153),
+        ),
+    )
+    encoder = replace(ENCODER_CONFIG, temporal_patch_size=1)
+    image = Image.new("RGBA", (17, 9), (0, 0, 0, 0))
+    result = config.preprocess([image], encoder)
+    assert result.grids == (ImageGrid(1, 2, 2),)
+    patches = result.patches.reshape(4, 3, 16, 16)
+    np.testing.assert_allclose(patches[0, :, 0, 0], 0.6, atol=1e-6)
+    np.testing.assert_allclose(patches[0, :, 0, 8], 0.2, atol=1e-6)
+    np.testing.assert_allclose(patches[1, :, 0, 0], 0.6, atol=1e-6)
+    np.testing.assert_allclose(patches[1, :, 0, 1], -1 - 2 / 255, atol=1e-6)
+    np.testing.assert_allclose(patches[2:], -1 - 2 / 255, atol=1e-6)

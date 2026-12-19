@@ -1,11 +1,12 @@
 """Each vision building block against its HuggingFace counterpart, with shared random weights."""
 
+import numpy as np
 import pytest
 import torch
 from jaxtyping import Array
 
 from lalamo.modules.token_mixer import AttentionImplementation, MixerForwardPassConfig
-from lalamo.modules.vision import ImageGrid
+from lalamo.modules.vision import ImageGrid, VisionRoPEConfig
 from tests.common import assert_close, tolerance
 
 from .common import (
@@ -39,6 +40,15 @@ def _hidden_states(grids: tuple[ImageGrid, ...]) -> Array:
     return first_layer.activation_trace.inputs
 
 
+@pytest.mark.parametrize("has_class_token", [False, True])
+def test_rope_offset_applies_only_to_patches(*, has_class_token: bool) -> None:
+    rope = VisionRoPEConfig(base=10_000.0, head_dim=4, position_offset=2)
+    embeddings = rope.compute_positional_embeddings((ImageGrid(1, 1, 1),), 1, has_class_token=has_class_token)
+    np.testing.assert_allclose(embeddings.cosines[-1], np.cos(2.0))
+    if has_class_token:
+        np.testing.assert_array_equal(embeddings.cosines[0], 1.0)
+
+
 @pytest.mark.parametrize("grids", GRID_PARAMS)
 def test_rope(grids: tuple[ImageGrid, ...]) -> None:
     encoder = lalamo_encoder()
@@ -64,7 +74,7 @@ def test_layer(grids: tuple[ImageGrid, ...]) -> None:
     result = encoder.layers[1](
         hidden_states,
         embeddings,
-        grids,
+        tuple(hf_cu_seqlens(grids).tolist()),
         MixerForwardPassConfig(attention_implementation=AttentionImplementation.XLA),
         keychain=keychain(),
     )

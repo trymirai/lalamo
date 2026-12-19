@@ -9,6 +9,8 @@ from jaxtyping import Array
 
 from lalamo.model import Model
 from lalamo.model_import.loaders.inkling import load_inkling2_loop_decoder
+from lalamo.model_import.loaders.vision import load_inkling_vision_encoder
+from lalamo.model_import.origins import Origin
 from lalamo.models import LanguageModel
 from lalamo.modules.activations import SiLU
 from lalamo.modules.attention_residual import (
@@ -35,9 +37,11 @@ from lalamo.modules.token_mixers.attention import (
 from lalamo.modules.token_mixers.convolutions import SeparableCausalConvConfig
 from lalamo.modules.transformer import TransformerConfig
 from lalamo.modules.transformer_layer import OutputConvConfig, SublayerConfig, TransformerLayerConfig
+from lalamo.modules.vision import VisionConfig
 from lalamo.weight_matrix import CompressionImplementation
 
 from .common import HuggingFaceLMConfig
+from .inkling2_vision import HFInkling2VisionConfig
 
 __all__ = ["HFInkling2LoopConfig"]
 
@@ -92,6 +96,7 @@ class HFInkling2LoopConfig(HuggingFaceLMConfig):
     mlp_up_softcap: float
     route_scale: float
     use_gate_bias: Literal[True]
+    vision_config: HFInkling2VisionConfig | None = None
 
     def __post_init__(self) -> None:
         if self.rms_norm_eps != 1e-6:
@@ -218,6 +223,13 @@ class HFInkling2LoopConfig(HuggingFaceLMConfig):
             ),
         )
 
+    def to_vision_config(self, origin: Origin) -> VisionConfig | None:  # noqa: ARG002
+        if self.vision_config is None:
+            return None
+        if self.vision_config.text_hidden_size != self.hidden_size:
+            raise ValueError("Inkling vision output width must match the decoder hidden size.")
+        return self.vision_config.to_vision_config()
+
     def to_decoder_config(
         self,
         metadata_dict: Mapping[str, str],  # noqa: ARG002
@@ -248,4 +260,7 @@ class HFInkling2LoopConfig(HuggingFaceLMConfig):
             weights_dict,
             loop_start=self.loop_config.core_start,
         )
-        return eqx.tree_at(lambda m: (m.decoder,), model, (decoder,))
+        if model.vision_encoder is not None:
+            encoder = load_inkling_vision_encoder(model.vision_encoder, weights_dict)
+            model = eqx.tree_at(lambda m: m.vision_encoder, model, encoder)
+        return eqx.tree_at(lambda m: m.decoder, model, decoder)

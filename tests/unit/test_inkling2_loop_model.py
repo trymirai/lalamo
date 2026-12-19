@@ -1,23 +1,36 @@
 import json
+from dataclasses import asdict
 from itertools import accumulate, chain, pairwise
 from pathlib import Path
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 import torch
+from einops import rearrange
 from jaxtyping import Array, Float, Int
+from PIL import Image
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
 from transformers.core_model_loading import Inkling2LoopDequantizeExperts
-from transformers.models.inkling2_loop.configuration_inkling2_loop import Inkling2LoopTextConfig
-from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopForCausalLM
+from transformers.models.inkling2.configuration_inkling2 import Inkling2VisionConfig
+from transformers.models.inkling2.modeling_inkling2 import Inkling2VisionModel
+from transformers.models.inkling2_loop.configuration_inkling2_loop import Inkling2LoopConfig, Inkling2LoopTextConfig
+from transformers.models.inkling2_loop.modeling_inkling2_loop import (
+    Inkling2LoopForCausalLM,
+    Inkling2LoopForConditionalGeneration,
+)
 
-from lalamo.initializer import EmptyInitializer
-from lalamo.model_import.loaders.inkling import load_inkling2_loop_decoder
 from lalamo.model_import.loaders.utils import dequantize_experts
 from lalamo.model_import.model_configs import HFInkling2LoopConfig
-from lalamo.model_import.origins import load_safetensors_weights
+from lalamo.model_import.model_configs.huggingface.inkling2_vision import HFInkling2VisionConfig
+from lalamo.model_import.origins import LocalOrigin, load_safetensors_weights
+from lalamo.models import GenerationConfig, LanguageModel
+from lalamo.models.chat_codec import ChatCodecConfig
 from lalamo.module import ForwardPassMode, Keychain
 from lalamo.modules import Decoder, DecoderForwardPassConfig
+from lalamo.modules.vision import ImageGrid, VisionConfig
 from lalamo.utils.parameter_path import ParameterPath
 from lalamo.utils.sharding import ShardingConfig
 from lalamo.utils.torch_interop import torch_to_jax
@@ -68,9 +81,8 @@ TEXT_CONFIG = {
 }
 
 
-@pytest.fixture(scope="module")
-def hf_model() -> Inkling2LoopForCausalLM:
-    config = Inkling2LoopTextConfig.from_dict(
+def hf_text_config() -> Inkling2LoopTextConfig:
+    return Inkling2LoopTextConfig.from_dict(
         {
             **TEXT_CONFIG,
             "layer_types": [
@@ -78,7 +90,11 @@ def hf_model() -> Inkling2LoopForCausalLM:
             ],
         },
     )
-    model = Inkling2LoopForCausalLM(config).eval()
+
+
+@pytest.fixture(scope="module")
+def hf_model() -> Inkling2LoopForCausalLM:
+    model = Inkling2LoopForCausalLM(hf_text_config()).eval()
     torch.manual_seed(0)
     with torch.no_grad():
         for tensor in chain(model.parameters(), model.buffers()):
@@ -97,17 +113,78 @@ def checkpoint_path(hf_model: Inkling2LoopForCausalLM, tmp_path_factory: pytest.
     return path
 
 
-def load_decoder(checkpoint_path: Path, device: jax.Device, dtype: jnp.dtype = jnp.dtype(jnp.float32)) -> Decoder:
-    hf_config = HFInkling2LoopConfig.from_json(checkpoint_path / "config.json")
-    decoder = hf_config.to_decoder_config({}).init(
-        EmptyInitializer(default_dtype=dtype, sharding_config=ShardingConfig.replicated([device])),
-    )
-    with load_safetensors_weights(checkpoint_path / "model.safetensors") as (weights, _):
-        return load_inkling2_loop_decoder(
-            decoder,
-            weights,
-            loop_start=hf_config.loop_config.core_start,
+def load_model(checkpoint_path: Path, device: jax.Device, dtype: jnp.dtype = jnp.dtype(jnp.float32)) -> LanguageModel:
+    foreign = HFInkling2LoopConfig.from_json(checkpoint_path / "config.json")
+    with load_safetensors_weights(checkpoint_path / "model.safetensors") as (weights, metadata):
+        config = foreign.to_lalamo_config(
+            metadata,
+            ChatCodecConfig("", None, "system", "user", "assistant", None, None),
+            GenerationConfig(),
+            origin=LocalOrigin(str(checkpoint_path)),
         )
+        model = foreign.load(
+            config, Tokenizer(WordLevel()), dtype, weights, sharding_config=ShardingConfig.replicated([device])
+        )
+    assert isinstance(model, LanguageModel)
+    return model
+
+
+def test_vision_encoder_matches_hf(tmp_path: Path) -> None:
+    vision = HFInkling2VisionConfig(
+        model_type="inkling2_vision",
+        hidden_size=64,
+        mlp_ratio=2.0,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        native_patch_size=4,
+        adapter_merge_size=2,
+        posemb_grid_size=8,
+        projection_hidden_dim=256,
+        text_hidden_size=32,
+        layer_norm_eps=1e-5,
+        projector_bias=False,
+    )
+    hf_config = Inkling2VisionConfig.from_dict(asdict(vision))
+    torch.manual_seed(0)
+    model = Inkling2LoopForConditionalGeneration(
+        Inkling2LoopConfig(text_config=hf_text_config(), vision_config=hf_config)
+    ).eval()
+    with torch.no_grad():
+        for parameter in model.model.vision_tower.parameters():
+            parameter.normal_(std=0.2)
+    # Load BF16 source weights in float32 so premature rounding of folded parameters is visible.
+    model.model.vision_tower.bfloat16()
+    model.save_pretrained(tmp_path)
+    reference = Inkling2VisionModel(hf_config).eval()
+    reference.load_state_dict(model.model.vision_tower.state_dict())
+    # Transformers saves normalized field names. Exercise the original published config.
+    vision_config = {**asdict(vision), "temporal_patch_size": 2}
+    path = tmp_path / "config.json"
+    path.write_text(
+        json.dumps({"model_type": "inkling2_loop", "text_config": TEXT_CONFIG, "vision_config": vision_config})
+    )
+    loaded = load_model(tmp_path, jax.devices("cpu")[0])
+    encoder = loaded.vision_encoder
+    config = loaded.config.vision_config
+    assert encoder is not None and config is not None
+    config = VisionConfig.from_json(json.loads(json.dumps(config.to_json())))
+    rng = np.random.default_rng(0)
+    square = rng.integers(0, 256, (8, 8, 3), dtype=np.uint8)
+    wide = rng.integers(0, 256, (17, 37, 3), dtype=np.uint8)
+    patches, grids = config.preprocess([Image.fromarray(square), Image.fromarray(wide)])
+    keychain = Keychain.init(0, sharding_config=loaded.sharding_config)
+    with jax.set_mesh(loaded.sharding_config.mesh):
+        actual = encoder(jnp.asarray(patches), grids, keychain=keychain).outputs
+        with pytest.raises(ValueError, match="multi-frame"):
+            encoder(jnp.asarray(patches), (ImageGrid(2, 4, 8),), keychain=keychain)
+
+    # The padded image spans 6 x 10 patches, straddling the 8 x 8 position table.
+    padded = np.pad(wide.astype(np.float32), ((0, 7), (0, 3), (0, 0)), constant_values=-1)
+    tiles = rearrange(padded, "(h p) (w q) c -> (h w) p q c", p=8, q=8)
+    pixels = torch.from_numpy(np.concatenate((square[None], tiles)))
+    with torch.no_grad():
+        expected = reference(pixels / 127.5 - 1, torch.tensor([[1, 1, 1], [1, 3, 5]])).pooler_output
+    np.testing.assert_allclose(actual, torch_to_jax(expected), atol=1e-4, rtol=1e-4)
 
 
 def make_token_ids() -> Int[Array, "batch tokens"]:
@@ -144,7 +221,7 @@ def test_decoder_matches_hf(
 ) -> None:
     device, *_ = jax.devices(backend)
     with jax.default_device(device):
-        decoder = load_decoder(checkpoint_path, device)
+        decoder = load_model(checkpoint_path, device).decoder
         token_ids = make_token_ids()
         with jax.set_mesh(decoder.sharding_config.mesh):
             result = decoder(
@@ -185,7 +262,7 @@ def chunked_logits(
 
 def test_bfloat16_chunked_inference_tracks_hf(hf_model: Inkling2LoopForCausalLM, checkpoint_path: Path) -> None:
     device, *_ = jax.devices("cpu")
-    decoder = load_decoder(checkpoint_path, device, jnp.dtype(jnp.bfloat16))
+    decoder = load_model(checkpoint_path, device, jnp.dtype(jnp.bfloat16)).decoder
     token_ids = make_token_ids()
     logits = chunked_logits(
         decoder,
@@ -214,7 +291,7 @@ def test_chunked_decoding_matches_hf(
 ) -> None:
     device, *_ = jax.devices(backend)
     with jax.default_device(device):
-        decoder = load_decoder(checkpoint_path, device)
+        decoder = load_model(checkpoint_path, device).decoder
         token_ids = make_token_ids()
         logits = chunked_logits(
             decoder,
@@ -229,7 +306,7 @@ def test_chunked_decoding_matches_hf(
 
 def test_suffix_prefill_matches_last_token_logits(checkpoint_path: Path) -> None:
     device, *_ = jax.devices("cpu")
-    decoder = load_decoder(checkpoint_path, device)
+    decoder = load_model(checkpoint_path, device).decoder
     token_ids = make_token_ids()
     batch_size, num_tokens = token_ids.shape
     lengths = jnp.array([num_tokens, num_tokens - 3], dtype=jnp.int32)

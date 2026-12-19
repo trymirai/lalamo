@@ -1,7 +1,10 @@
 from dataclasses import dataclass, replace
+from itertools import accumulate
 
 import equinox as eqx
+import numpy as np
 from einops import rearrange
+from jax import numpy as jnp
 from jaxtyping import Array, Float
 
 from lalamo.exportable import Exportable
@@ -45,10 +48,13 @@ class VisionEncoderConfig(LalamoConfig):
     """Patch embedding, ViT blocks with 2D RoPE, and a patch merger producing output embeddings."""
 
     patch_embedding_config: LinearConfig
+    has_patch_embedding_biases: bool
+    has_class_token: bool
+    pre_encoder_norm_config: NormalizationConfig | None
     position_embedding_config: InterpolatedPositionEmbeddingConfig
     rope_config: VisionRoPEConfig
     layer_configs: tuple[VisionLayerConfig, ...]
-    merger_norm_config: NormalizationConfig
+    merger_norm_config: NormalizationConfig | None
     merger_mlp_config: UngatedMLPConfig
     in_channels: int
     temporal_patch_size: int
@@ -70,20 +76,30 @@ class VisionEncoderConfig(LalamoConfig):
     def init(self, initializer: Initializer) -> "VisionEncoder":
         initializer = replace(initializer, sharding_config=ShardingConfig(mesh=initializer.sharding_config.mesh))
         merged_dim = self.model_dim * self.spatial_merge_size**2
+        pre_encoder_norm = merger_norm = None
+        if self.pre_encoder_norm_config is not None:
+            pre_encoder_norm = self.pre_encoder_norm_config.init(initializer, self.model_dim)
+        if self.merger_norm_config is not None:
+            merger_norm = self.merger_norm_config.init(initializer, self.model_dim)
+        class_embedding = None
+        if self.has_class_token:
+            class_embedding = initializer.zeros((self.model_dim,))
         return VisionEncoder(
+            class_embedding=class_embedding,
+            pre_encoder_norm=pre_encoder_norm,
             config=self,
             sharding_config=initializer.sharding_config,
             patch_embedding=self.patch_embedding_config.init(
                 initializer,
                 self.in_channels * self.temporal_patch_size * self.patch_size**2,
                 (self.model_dim,),
-                has_biases=True,
+                has_biases=self.has_patch_embedding_biases,
             ),
             position_embedding=self.position_embedding_config.init(initializer, self.model_dim),
             layers=tuple(
                 layer_config.init(initializer, self.model_dim, self.hidden_dim) for layer_config in self.layer_configs
             ),
-            merger_norm=self.merger_norm_config.init(initializer, self.model_dim),
+            merger_norm=merger_norm,
             merger_mlp=self.merger_mlp_config.init(initializer, merged_dim, merged_dim, self.output_dim),
         )
 
@@ -92,7 +108,9 @@ class VisionEncoder(LalamoModule[VisionEncoderConfig]):
     patch_embedding: Linear
     position_embedding: InterpolatedPositionEmbedding
     layers: tuple[VisionLayer, ...]
-    merger_norm: Normalization
+    class_embedding: Float[Array, " channels"] | None
+    pre_encoder_norm: Normalization | None
+    merger_norm: Normalization | None
     merger_mlp: UngatedMLP
 
     @eqx.filter_jit
@@ -108,6 +126,8 @@ class VisionEncoder(LalamoModule[VisionEncoderConfig]):
         keychain: Keychain,
     ) -> VisionEncoderResult:
         """Encode the patches of several images, packed back to back; ``grids`` gives each image's size."""
+        if self.class_embedding is not None and any(grid.num_frames > 1 for grid in grids):
+            raise ValueError("Vision encoders with class tokens do not support multi-frame grids.")
         num_patches, _ = patches.shape
         assert num_patches == sum(grid.num_patches for grid in grids)
 
@@ -122,17 +142,32 @@ class VisionEncoder(LalamoModule[VisionEncoderConfig]):
             keychain=embedding_keychain,
         )
         position_embeddings = self.position_embedding(grids, merge_size).astype(patch_embeddings.dtype)
-        positional_embeddings = self.config.rope_config.compute_positional_embeddings(grids, merge_size).astype(
-            forward_pass_config.rope_dtype,
-        )
+        positional_embeddings = self.config.rope_config.compute_positional_embeddings(
+            grids,
+            merge_size,
+            has_class_token=self.class_embedding is not None,
+        ).astype(forward_pass_config.rope_dtype)
 
         hidden_states = patch_embeddings + position_embeddings
+        frame_sizes = [grid.patches_per_frame for grid in grids for _ in range(grid.num_frames)]
+        patch_indices = None
+        if self.class_embedding is not None:
+            patch_indices = np.arange(num_patches) + np.repeat(np.arange(1, len(frame_sizes) + 1), frame_sizes)
+            frame_sizes = [size + 1 for size in frame_sizes]
+            sequence = jnp.broadcast_to(
+                self.class_embedding.astype(hidden_states.dtype), (sum(frame_sizes), self.config.model_dim)
+            )
+            hidden_states = sequence.at[patch_indices].set(hidden_states)
+        frame_bounds = tuple(accumulate(frame_sizes, initial=0))
+        if self.pre_encoder_norm is not None:
+            hidden_states = call_vmapped(self.pre_encoder_norm, hidden_states)
+
         layer_results = []
         for layer, layer_keychain in zip(self.layers, layer_keychains, strict=True):
             layer_result = layer(
                 hidden_states,
                 positional_embeddings,
-                grids,
+                frame_bounds,
                 forward_pass_config,
                 return_activation_trace=return_activation_trace,
                 keychain=layer_keychain,
@@ -140,9 +175,13 @@ class VisionEncoder(LalamoModule[VisionEncoderConfig]):
             hidden_states = layer_result.outputs
             layer_results.append(layer_result)
 
+        if patch_indices is not None:
+            hidden_states = hidden_states[patch_indices]
+        if self.merger_norm is not None:
+            hidden_states = call_vmapped(self.merger_norm, hidden_states)
         # Patches from each merge block are contiguous in the preprocessor's output.
         merged = rearrange(
-            call_vmapped(self.merger_norm, hidden_states),
+            hidden_states,
             "(merged_tokens block) channels -> merged_tokens (block channels)",
             block=merge_size**2,
         )
