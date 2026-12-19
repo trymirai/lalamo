@@ -53,7 +53,7 @@ def states_to_levels(states: Array) -> Array:
 @dataclass(frozen=True)
 class QtipGaussianSpec(WeightMatrixSpec):
     vector_width: Literal[2, 4]
-    transition_bits: Literal[4, 6, 7, 8]
+    transition_bits: Literal[4, 6, 7, 8, 9]
     restart_columns: Literal[0, 64, 128]
     codebook: TrellisCodebook
     layout: Layout = Layout.OUTPUT_INPUT
@@ -62,7 +62,7 @@ class QtipGaussianSpec(WeightMatrixSpec):
 
     def __post_init__(self) -> None:
         match self.vector_width, self.transition_bits, self.restart_columns:
-            case (2, 4 | 6 | 8, 0) | (4, 8, 0) | (4, 6 | 7 | 8, 64 | 128):
+            case (2, 4 | 6 | 8 | 9, 0) | (4, 8, 0) | (4, 6 | 7 | 8, 64 | 128):
                 return
             case unsupported:
                 raise ValueError(f"Unsupported QTIP Gaussian layout {unsupported}")
