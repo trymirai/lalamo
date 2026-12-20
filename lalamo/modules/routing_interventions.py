@@ -30,6 +30,7 @@ __all__ = [
     "TreeOwnRouting",
     "TreeSetRouting",
     "TreeWeightState",
+    "TreeWeightedMassFloorRouting",
     "TreeWeightedMassRouting",
     "WindowState",
     "WindowedRouting",
@@ -933,8 +934,26 @@ class TreeSetRouting(RoutingIntervention):
             biases,
             self.substitutes,
             own_normalization=self.own_normalization,
+            drop_outside=self._routes_below_selection,
         )
         return routing, state
+
+    @property
+    def _routes_below_selection(self) -> bool:
+        """Whether the set may hold fewer experts than a token selects (the other slots are then not dispatched)."""
+        return False
+
+    def _set_floor(self, num_active: int) -> int:
+        """The experts the set holds before the threshold may stop it: those one token needs."""
+        return num_active
+
+    def _short_of_mass(
+        self,
+        node: Float[Array, "tokens batch"],  # noqa: ARG002
+        best_values: Float[Array, "tokens batch active"],  # noqa: ARG002
+    ) -> Bool[Array, ""] | None:
+        """Whether the nodes keep too little of their mixtures for the set to stop; None: no such floor."""
+        return None
 
     def _node_weights(
         self,
@@ -980,6 +999,7 @@ class TreeSetRouting(RoutingIntervention):
         """
         num_experts = values.shape[-1]
         expert_ids = jnp.arange(num_experts)
+        floor = self._set_floor(num_active)
 
         def add_expert(
             carry: tuple[Array, Array, Array, Array], _: None
@@ -990,7 +1010,11 @@ class TreeSetRouting(RoutingIntervention):
             floor_left = forced & ~taken
             lays_floor = floor_left.any()
             best = jnp.argmax(jnp.where(lays_floor & ~floor_left, -jnp.inf, gain))
-            adds = growing & (lays_floor | (count < num_active) | (gain.max() >= self.threshold))
+            grows = lays_floor | (count < floor) | (gain.max() >= self.threshold)
+            short = self._short_of_mass(node, best_values)
+            if short is not None:
+                grows = grows | short
+            adds = growing & grows
             added = (best == expert_ids) & adds
             candidate = (values * added.astype(values.dtype)).sum(axis=-1, keepdims=True)
             best_values = jnp.sort(jnp.concatenate([best_values, candidate], axis=-1), axis=-1)[..., 1:]
@@ -1051,11 +1075,19 @@ def _routed_inside(
     substitutes: tuple[tuple[int, ...], ...] | None,
     *,
     own_normalization: bool = False,
+    drop_outside: bool = False,
 ) -> RoutingMap:
     """The routing of the active tokens inside their sets: the routing function's best inside the set with its
     weights (over the selection, or with `own_normalization` over the token's own selection), or, with
-    `substitutes`, the own experts inside the set and stand-ins with the own weights."""
+    `substitutes`, the own experts inside the set and stand-ins with the own weights.
+
+    With `drop_outside` a set may hold fewer experts than a token selects: the slots its best inside the set leaves
+    over (they fall outside the set) are not dispatched, and the weights of the dispatched experts are rescaled to
+    the sum the routing function gave the whole selection. Only without `substitutes` and `own_normalization`."""
     restricted = jnp.where(token_set, scores, -jnp.inf)
+    dispatched = None
+    if drop_outside and (substitutes is not None or own_normalization):
+        raise ValueError("a set smaller than the selection is routed without stand-ins and own normalization")
     if substitutes is None:
         _, selected = jax.lax.top_k(restricted, num_active)
         selected = _like(selected, base.active_expert_indices)
@@ -1071,6 +1103,14 @@ def _routed_inside(
             weights = jax.vmap(lambda step, chosen: routing_function.weights_of(step, chosen, biases))(
                 router_logits, selected
             )
+        if drop_outside:
+            inside = jnp.take_along_axis(token_set, selected, axis=-1)
+            wide = weights.astype(jnp.float32)
+            kept = jnp.where(inside, wide, 0.0)
+            weights = (kept * (wide.sum(axis=-1, keepdims=True) / kept.sum(axis=-1, keepdims=True))).astype(
+                weights.dtype
+            )
+            dispatched = _like(inside, base.active_expert_indices) | ~active[:, :, None]
         effective = restricted
     else:
         selected = _like(
@@ -1088,6 +1128,7 @@ def _routed_inside(
             active[:, :, None], _like(weights, base.active_expert_weights), base.active_expert_weights
         ),
         effective_logits=jnp.where(active[:, :, None], effective, scores),
+        dispatched=dispatched,
     )
 
 
@@ -1304,6 +1345,73 @@ class TreeWeightedMassRouting(TreeMassRouting):
                 f" got {type(state).__name__}"
             )
         return node * state.node_weight.astype(jnp.float32)[None, :]
+
+
+LOG_UTILITY_FLOOR = 1e-3
+"""The least kept share `TreeWeightedMassFloorRouting` takes the logarithm of under `log_utility`."""
+
+
+@dataclass(frozen=True)
+class TreeWeightedMassFloorRouting(TreeWeightedMassRouting):
+    """`TreeWeightedMassRouting` whose set may hold fewer experts than a token selects.
+
+    The set stops when the best gain falls below `threshold`, but not before it holds `min_size` experts and not
+    while the nodes keep less than `mass_floor` of their mixtures: what a node keeps is the sum of its best values
+    inside the set (one when the set holds all its own experts), averaged over the nodes with the weights of the
+    gain. A token is routed to the experts the routing function ranks highest inside the set, at most as many as
+    it selects; when the set holds fewer, its other slots are not dispatched and the weights of the dispatched
+    experts are rescaled to the sum the routing function gave the selection. With `min_size` equal to the experts a
+    token selects and no mass floor this is `TreeWeightedMassRouting`. Stand-ins and own normalization are not
+    defined for a set smaller than the selection.
+
+    With `log_utility` a node is worth the logarithm of what it keeps (counted as at least `LOG_UTILITY_FLOOR`, so
+    that a node which keeps nothing yet is worth a finite amount): a lost share costs about its own size while the
+    node keeps most of its mixture and more the more the node has already lost, with no parameter. It replaces
+    `loss_power`, which must then be one.
+    """
+
+    min_size: int = 1
+    mass_floor: float = 0.0
+    log_utility: bool = False
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if self.min_size < 1:
+            raise ValueError(f"min_size must be at least one, got {self.min_size}")
+        if not 0.0 <= self.mass_floor <= 1.0:
+            raise ValueError(f"mass_floor is a share of the mixtures, between zero and one, got {self.mass_floor}")
+        if self.substitutes is not None or self.own_normalization:
+            raise ValueError("a set smaller than the selection is routed without stand-ins and own normalization")
+        if self.log_utility and self.loss_power != 1.0:
+            raise ValueError(f"log_utility replaces loss_power, which must then be one, got {self.loss_power}")
+
+    def _token_gain(
+        self,
+        values: Float[Array, "tokens batch experts"],
+        best_values: Float[Array, "tokens batch active"],
+    ) -> Float[Array, "tokens batch experts"]:
+        excess = super()._token_gain(values, best_values)
+        if not self.log_utility:
+            return excess
+        kept = jnp.maximum(best_values.sum(axis=-1, keepdims=True), LOG_UTILITY_FLOOR)
+        return jnp.log1p(excess / kept)
+
+    @property
+    def _routes_below_selection(self) -> bool:
+        return True
+
+    def _set_floor(self, num_active: int) -> int:  # noqa: ARG002
+        return self.min_size
+
+    def _short_of_mass(
+        self,
+        node: Float[Array, "tokens batch"],
+        best_values: Float[Array, "tokens batch active"],
+    ) -> Bool[Array, ""] | None:
+        if self.mass_floor == 0.0:
+            return None
+        kept = jnp.einsum("tb,tb->", node, best_values.sum(axis=-1))
+        return kept < self.mass_floor * node.sum()
 
 
 @dataclass(frozen=True)
