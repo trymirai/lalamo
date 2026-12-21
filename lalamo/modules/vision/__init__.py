@@ -6,10 +6,21 @@ from .image_background import (
 )
 from .image_grid import ImageGrid
 from .image_preprocessing import ImagePreprocessingConfig, PreprocessedImages
-from .image_resize import ImageResizeConfig, ImageResizePaddingConfig, ImageSizeConfig
-from .position_embedding import InterpolatedPositionEmbedding, InterpolatedPositionEmbeddingConfig
+from .image_resize import ImageResizeConfig, ImageResizePaddingConfig, ImageResizeToTokenBudgetConfig, ImageSizeConfig
+from .position_embedding import (
+    InterpolatedPositionEmbedding,
+    InterpolatedPositionEmbeddingConfig,
+    PositionEmbeddingPadding,
+)
 from .vision import VisionConfig
-from .vision_encoder import VisionEncoder, VisionEncoderActivationTrace, VisionEncoderConfig, VisionEncoderResult
+from .vision_encoder import (
+    VisionEncoder,
+    VisionEncoderActivationTrace,
+    VisionEncoderConfig,
+    VisionEncoderResult,
+    VisionProjectionConfig,
+    VisionWindowConfig,
+)
 from .vision_layer import VisionLayer, VisionLayerActivationTrace, VisionLayerConfig, VisionLayerResult
 from .vision_rope import VisionRoPEConfig
 
@@ -20,10 +31,12 @@ __all__ = [
     "ImagePreprocessingConfig",
     "ImageResizeConfig",
     "ImageResizePaddingConfig",
+    "ImageResizeToTokenBudgetConfig",
     "ImageSizeConfig",
     "ImageSolidBackgroundConfig",
     "InterpolatedPositionEmbedding",
     "InterpolatedPositionEmbeddingConfig",
+    "PositionEmbeddingPadding",
     "PreprocessedImages",
     "RgbColor",
     "VisionConfig",
@@ -35,5 +48,7 @@ __all__ = [
     "VisionLayerActivationTrace",
     "VisionLayerConfig",
     "VisionLayerResult",
+    "VisionProjectionConfig",
     "VisionRoPEConfig",
+    "VisionWindowConfig",
 ]

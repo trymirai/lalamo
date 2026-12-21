@@ -9,7 +9,7 @@ from PIL import Image
 from lalamo.module import LalamoConfig
 from lalamo.utils.registry_abc import RegistryABC
 
-__all__ = ["ImageResizeConfig", "ImageResizePaddingConfig", "ImageSizeConfig"]
+__all__ = ["ImageResizeConfig", "ImageResizePaddingConfig", "ImageResizeToTokenBudgetConfig", "ImageSizeConfig"]
 
 
 @dataclass(frozen=True)
@@ -52,3 +52,26 @@ class ImageResizePaddingConfig(ImageSizeConfig):
             ((0, -height % factor), (0, -width % factor), (0, 0)),
             constant_values=self.padding_value,
         )
+
+
+@dataclass(frozen=True)
+class ImageResizeToTokenBudgetConfig(ImageSizeConfig):
+    max_tokens: int
+
+    def prepare(self, image: Image.Image, factor: int) -> Float[np.ndarray, "height width channels"]:
+        width, height = image.size
+        rows, columns = height / factor, width / factor
+        if rows * columns > self.max_tokens:
+            scale = math.sqrt(self.max_tokens / (rows * columns))
+            rows, columns = rows * scale, columns * scale
+        candidates = {
+            (h, w)
+            for h in (math.floor(rows), math.ceil(rows))
+            for w in (math.floor(columns), math.ceil(columns))
+            if h >= 1 and w >= 1 and h * w <= self.max_tokens
+        }
+        if not candidates:
+            candidates = {(max(1, round(rows)), max(1, round(columns)))}
+        target_rows, target_columns = min(candidates, key=lambda grid: abs(grid[0] / grid[1] - height / width))
+        resized = image.resize((target_columns * factor, target_rows * factor), resample=Image.Resampling.LANCZOS)
+        return np.asarray(resized, dtype=np.float64)

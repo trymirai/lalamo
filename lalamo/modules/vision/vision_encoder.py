@@ -2,6 +2,7 @@ from dataclasses import dataclass, replace
 from itertools import accumulate
 
 import equinox as eqx
+import jax
 import numpy as np
 from einops import rearrange
 from jax import numpy as jnp
@@ -17,6 +18,7 @@ from lalamo.modules.rope import PositionalEmbeddings
 from lalamo.modules.token_mixer import AttentionImplementation, MixerForwardPassConfig
 from lalamo.modules.utils import call_vmapped
 from lalamo.utils.sharding import ShardingConfig
+from lalamo.weight_matrix import MatmulConfig
 
 from .image_grid import ImageGrid
 from .position_embedding import InterpolatedPositionEmbedding, InterpolatedPositionEmbeddingConfig
@@ -28,6 +30,8 @@ __all__ = [
     "VisionEncoderActivationTrace",
     "VisionEncoderConfig",
     "VisionEncoderResult",
+    "VisionProjectionConfig",
+    "VisionWindowConfig",
 ]
 
 
@@ -41,6 +45,53 @@ class VisionEncoderActivationTrace(Exportable, eqx.Module):
 class VisionEncoderResult(Exportable, eqx.Module):
     outputs: Float[Array, "merged_tokens out_channels"]
     activation_trace: VisionEncoderActivationTrace | None
+
+
+@dataclass(frozen=True)
+class VisionProjectionConfig(LalamoConfig):
+    input_dim: int
+    normalization_config: NormalizationConfig
+
+    def init(self, initializer: Initializer, output_dim: int) -> "VisionProjection":
+        return VisionProjection(
+            linear=LinearConfig().init(initializer, self.input_dim, (output_dim,), has_biases=False),
+            normalization=self.normalization_config.init(initializer, output_dim),
+        )
+
+
+class VisionProjection(eqx.Module):
+    linear: Linear
+    normalization: Normalization
+
+    def __call__(
+        self, inputs: Float[Array, " channels"], *, forward_pass_config: MatmulConfig, keychain: Keychain
+    ) -> Float[Array, " out_channels"]:
+        (outputs,) = self.linear(inputs, forward_pass_config=forward_pass_config, keychain=keychain)
+        return self.normalization(outputs)
+
+
+@dataclass(frozen=True)
+class VisionWindowConfig(LalamoConfig):
+    size_in_patches: int
+    layer_indices: tuple[int, ...]
+
+    def __post_init__(self) -> None:
+        if self.size_in_patches <= 0:
+            raise ValueError("Attention window size must be positive.")
+
+    def partition(self, grids: tuple[ImageGrid, ...], merge_size: int) -> tuple[np.ndarray, tuple[int, ...]]:
+        indices, sizes = [], []
+        offset = 0
+        for grid in grids:
+            rows, columns = grid.patch_coordinates(merge_size) // self.size_in_patches
+            windows = rows * (columns.max() + 1) + columns
+            order = np.argsort(windows, kind="stable")
+            lengths = np.unique(windows, return_counts=True)[1].tolist()
+            for _ in range(grid.num_frames):
+                indices.append(order + offset)
+                sizes.extend(lengths)
+                offset += grid.patches_per_frame
+        return np.concatenate(indices), tuple(accumulate(sizes, initial=0))
 
 
 @dataclass(frozen=True)
@@ -63,8 +114,15 @@ class VisionEncoderConfig(LalamoConfig):
     model_dim: int
     hidden_dim: int
     output_dim: int
+    window_config: VisionWindowConfig | None = None
+    projection_config: VisionProjectionConfig | None = None
 
     def __post_init__(self) -> None:
+        if self.window_config is not None:
+            if self.has_class_token:
+                raise ValueError("Window attention does not support class tokens.")
+            if any(i not in range(len(self.layer_configs)) for i in self.window_config.layer_indices):
+                raise ValueError("Window attention layer index out of range.")
         mismatched_layers = [
             index
             for index, layer_config in enumerate(self.layer_configs)
@@ -84,6 +142,12 @@ class VisionEncoderConfig(LalamoConfig):
         class_embedding = None
         if self.has_class_token:
             class_embedding = initializer.zeros((self.model_dim,))
+        projection = None
+        merger_hidden_dim = merged_dim
+        merger_output_dim = self.output_dim
+        if self.projection_config is not None:
+            projection = self.projection_config.init(initializer, self.output_dim)
+            merger_hidden_dim = merger_output_dim = self.projection_config.input_dim
         return VisionEncoder(
             class_embedding=class_embedding,
             pre_encoder_norm=pre_encoder_norm,
@@ -100,7 +164,8 @@ class VisionEncoderConfig(LalamoConfig):
                 layer_config.init(initializer, self.model_dim, self.hidden_dim) for layer_config in self.layer_configs
             ),
             merger_norm=merger_norm,
-            merger_mlp=self.merger_mlp_config.init(initializer, merged_dim, merged_dim, self.output_dim),
+            merger_mlp=self.merger_mlp_config.init(initializer, merged_dim, merger_hidden_dim, merger_output_dim),
+            projection=projection,
         )
 
 
@@ -112,6 +177,7 @@ class VisionEncoder(LalamoModule[VisionEncoderConfig]):
     pre_encoder_norm: Normalization | None
     merger_norm: Normalization | None
     merger_mlp: UngatedMLP
+    projection: VisionProjection | None
 
     @eqx.filter_jit
     def __call__(
@@ -162,23 +228,38 @@ class VisionEncoder(LalamoModule[VisionEncoderConfig]):
         if self.pre_encoder_norm is not None:
             hidden_states = call_vmapped(self.pre_encoder_norm, hidden_states)
 
+        # Windows only permute patches within a frame, so full attention can use the same order.
+        windows = self.config.window_config
+        layer_embeddings = positional_embeddings
+        bounds = [frame_bounds] * len(self.layers)
+        if windows is not None:
+            order, window_bounds = windows.partition(grids, merge_size)
+            hidden_states = hidden_states[order]
+            layer_embeddings = jax.tree.map(lambda value: value[order], positional_embeddings)
+            patch_indices = np.argsort(order)
+            for index in windows.layer_indices:
+                bounds[index] = window_bounds
         layer_results = []
-        for layer, layer_keychain in zip(self.layers, layer_keychains, strict=True):
+        for layer, layer_keychain, layer_bounds in zip(self.layers, layer_keychains, bounds, strict=True):
             layer_result = layer(
                 hidden_states,
-                positional_embeddings,
-                frame_bounds,
+                layer_embeddings,
+                layer_bounds,
                 forward_pass_config,
                 return_activation_trace=return_activation_trace,
                 keychain=layer_keychain,
             )
             hidden_states = layer_result.outputs
-            layer_results.append(layer_result)
+            if return_activation_trace:
+                layer_results.append(layer_result)
 
         if patch_indices is not None:
             hidden_states = hidden_states[patch_indices]
         if self.merger_norm is not None:
             hidden_states = call_vmapped(self.merger_norm, hidden_states)
+        projection_keychain = merger_keychain
+        if self.projection is not None:
+            merger_keychain, projection_keychain = merger_keychain.split()
         # Patches from each merge block are contiguous in the preprocessor's output.
         merged = rearrange(
             hidden_states,
@@ -191,8 +272,17 @@ class VisionEncoder(LalamoModule[VisionEncoderConfig]):
             forward_pass_config=forward_pass_config.matmul_config,
             keychain=merger_keychain,
         )
+        if self.projection is not None:
+            outputs = call_vmapped(
+                self.projection,
+                self.merger_mlp.config.activation(outputs),
+                forward_pass_config=forward_pass_config.matmul_config,
+                keychain=projection_keychain,
+            )
 
         if return_activation_trace:
+            if windows is not None:
+                layer_results = jax.tree.map(lambda value: value[patch_indices], layer_results)
             activation_trace = VisionEncoderActivationTrace(
                 patch_embeddings=patch_embeddings,
                 position_embeddings=position_embeddings,

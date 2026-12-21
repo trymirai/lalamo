@@ -20,4 +20,9 @@ def test_vision_config_round_trip() -> None:
             image_std=(0.5, 0.5, 0.5),
         ),
     )
-    assert VisionConfig.from_json(json.loads(json.dumps(config.to_json()))) == config
+    exported = json.loads(json.dumps(config.to_json()))
+    encoder = exported["encoder_config"]
+    assert encoder["projection_config"] is None
+    assert encoder["window_config"] is None
+    assert encoder["position_embedding_config"]["padding"] == "nearest"
+    assert VisionConfig.from_json(exported) == config

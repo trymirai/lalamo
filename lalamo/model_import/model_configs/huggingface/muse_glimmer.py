@@ -1,22 +1,39 @@
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal
 
+from lalamo.model_import.loaders.vision import load_muse_glimmer_vision_encoder
+from lalamo.model_import.origins import FileSpec, Origin
 from lalamo.modules import AdditiveResidualConfig, SublayerConfig
-from lalamo.modules.activations import SiLU
+from lalamo.modules.activations import GELU, SiLU
 from lalamo.modules.decoder import DecoderConfig
 from lalamo.modules.embedding import UntiedEmbeddingConfig
 from lalamo.modules.linear import LinearConfig
-from lalamo.modules.mlp import DenseMLPConfig
+from lalamo.modules.mlp import DenseMLPConfig, UngatedMLPConfig
 from lalamo.modules.normalization import NormalizationConfig, UpcastMode
 from lalamo.modules.rope import UnscaledRoPEConfig
 from lalamo.modules.token_mixers.attention import AttentionConfig
 from lalamo.modules.transformer import TransformerConfig
 from lalamo.modules.transformer_layer import TransformerLayerConfig
+from lalamo.modules.vision import (
+    ImagePreprocessingConfig,
+    ImageResizeToTokenBudgetConfig,
+    ImageSolidBackgroundConfig,
+    InterpolatedPositionEmbeddingConfig,
+    PositionEmbeddingPadding,
+    RgbColor,
+    VisionConfig,
+    VisionEncoderConfig,
+    VisionLayerConfig,
+    VisionProjectionConfig,
+    VisionRoPEConfig,
+    VisionWindowConfig,
+)
 
 from .common import HuggingFaceLMConfig, QuantizationConfigType
 
-__all__ = ["HFMuseGlimmerConfig"]
+__all__ = ["HFMuseGlimmer15Config", "HFMuseGlimmerConfig"]
 
 
 @dataclass(frozen=True)
@@ -219,3 +236,95 @@ class HFMuseGlimmerConfig(HuggingFaceLMConfig):
         metadata_dict: Mapping[str, str],
     ) -> DecoderConfig:
         return self.text_config.to_decoder_config(metadata_dict=metadata_dict)
+
+
+@dataclass(frozen=True)
+class HFMuseGlimmer15VisionConfig(HFMuseGlimmerVisionConfig):
+    use_ij_pos_encoding: Literal[True]
+
+
+@dataclass(frozen=True)
+class HFMuseGlimmerImageProcessorConfig:
+    image_mean: tuple[float, float, float]
+    image_std: tuple[float, float, float]
+    max_image_tokens: int
+    resample: Literal[1]
+
+
+@dataclass(frozen=True)
+class HFMuseGlimmer15Config(HFMuseGlimmerConfig):
+    vision_config: HFMuseGlimmer15VisionConfig
+    _load_vision_encoder = staticmethod(load_muse_glimmer_vision_encoder)
+
+    def to_vision_config(self, origin: Origin) -> VisionConfig:
+        vision = self.vision_config
+        if vision.pos_emb_width != vision.pos_emb_height:
+            raise ValueError("Glimmer requires a square position embedding table.")
+        if self.out_hidden_size != vision.hidden_size * vision.merge_size**2:
+            raise ValueError("Glimmer adapter input width must match the merged patches.")
+        if len(vision.layer_types) != vision.num_hidden_layers:
+            raise ValueError("Glimmer vision layer count does not match layer_types.")
+
+        with origin.resolve_file(FileSpec("processor_config.json")).open() as file:
+            processor = self._converter.structure(
+                json.load(file)["image_processor"], HFMuseGlimmerImageProcessorConfig
+            )
+        activation = GELU(approximate=False)
+        head_dim = vision.hidden_size // vision.num_attention_heads
+        layer = VisionLayerConfig.vit(
+            head_dim=head_dim,
+            num_heads=vision.num_attention_heads,
+            epsilon=vision.layer_norm_eps,
+            activation=activation,
+        )
+        return VisionConfig(
+            preprocessing_config=ImagePreprocessingConfig(
+                image_size_config=ImageResizeToTokenBudgetConfig(max_tokens=processor.max_image_tokens),
+                alpha_background_config=ImageSolidBackgroundConfig(RgbColor(red=255, green=255, blue=255)),
+                image_mean=processor.image_mean,
+                image_std=processor.image_std,
+            ),
+            encoder_config=VisionEncoderConfig(
+                patch_embedding_config=LinearConfig(),
+                has_patch_embedding_biases=False,
+                has_class_token=False,
+                pre_encoder_norm_config=layer.pre_attention_norm_config,
+                position_embedding_config=InterpolatedPositionEmbeddingConfig(
+                    num_positions=vision.pos_emb_height**2,
+                    align_corners=False,
+                    padding=PositionEmbeddingPadding.ZEROS,
+                ),
+                rope_config=VisionRoPEConfig(
+                    base=vision.rope_parameters.rope_theta, head_dim=head_dim, position_offset=1
+                ),
+                layer_configs=(layer,) * vision.num_hidden_layers,
+                merger_norm_config=layer.pre_attention_norm_config,
+                merger_mlp_config=UngatedMLPConfig(
+                    linear_config=LinearConfig(),
+                    activation=activation,
+                    has_up_biases=False,
+                    has_down_biases=False,
+                ),
+                in_channels=3,
+                temporal_patch_size=vision.patch_temporal,
+                patch_size=vision.patch_size,
+                spatial_merge_size=vision.merge_size,
+                model_dim=vision.hidden_size,
+                hidden_dim=vision.intermediate_size,
+                output_dim=self.text_config.hidden_size,
+                projection_config=VisionProjectionConfig(
+                    input_dim=self.projector_hidden_size,
+                    normalization_config=NormalizationConfig(
+                        epsilon=self.text_config.rms_norm_eps,
+                        scale_offset=None,
+                        upcast_mode=UpcastMode.FULL_LAYER,
+                        subtract_mean=False,
+                        has_scale=False,
+                    ),
+                ),
+                window_config=VisionWindowConfig(
+                    size_in_patches=vision.pos_emb_height,
+                    layer_indices=tuple(i for i, kind in enumerate(vision.layer_types) if kind == "window_attention"),
+                ),
+            ),
+        )

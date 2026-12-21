@@ -1,6 +1,7 @@
 from frozendict import frozendict
 
 from lalamo.model_import.model_configs import HFMuseGlimmerConfig
+from lalamo.model_import.model_configs.huggingface.muse_glimmer import HFMuseGlimmer15Config
 from lalamo.model_import.model_spec import ConfigMap, FileSpec, LanguageModelSpec
 from lalamo.model_import.origins import HuggingFaceOrigin
 from lalamo.models.chat_codec import (
@@ -28,6 +29,14 @@ MUSE_RESPONSE_FORMAT = ResponseFormat(
 )
 
 
+_REASONING_EFFORTS = frozendict(
+    {
+        effort: effort.value
+        for effort in (ReasoningEffort.LOW, ReasoningEffort.MEDIUM, ReasoningEffort.HIGH, ReasoningEffort.XHIGH)
+    }
+)
+
+
 MUSE_GLIMMER_MODELS = [
     LanguageModelSpec(
         vendor="Meta",
@@ -48,14 +57,22 @@ MUSE_GLIMMER_MODELS = [
         reasoning_config=ReasoningConfig(
             default_reasoning_effort=ReasoningEffort.HIGH,
             field_name="reasoning_strength",
-            reasoning_effort_to_field_value=frozendict(
-                {
-                    ReasoningEffort.LOW: "low",
-                    ReasoningEffort.MEDIUM: "medium",
-                    ReasoningEffort.HIGH: "high",
-                    ReasoningEffort.XHIGH: "xhigh",
-                }
-            ),
+            reasoning_effort_to_field_value=_REASONING_EFFORTS,
+        ),
+    ),
+    LanguageModelSpec(
+        vendor="Meta",
+        family="Muse-Glimmer",
+        name="Muse-Glimmer-1.5-30B",
+        size="30B",
+        origin=HuggingFaceOrigin(repo="meta-models/Muse-Glimmer-1.5-30B"),
+        config_type=HFMuseGlimmer15Config,
+        configs=ConfigMap(chat_template=FileSpec("chat_template.jinja")),
+        response_format=MUSE_RESPONSE_FORMAT,
+        reasoning_config=ReasoningConfig(
+            default_reasoning_effort=ReasoningEffort.XHIGH,
+            field_name="reasoning_effort",
+            reasoning_effort_to_field_value=_REASONING_EFFORTS,
         ),
     ),
 ]

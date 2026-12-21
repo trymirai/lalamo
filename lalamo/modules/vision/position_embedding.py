@@ -1,6 +1,7 @@
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
+from enum import StrEnum
 from functools import partial
 
 import equinox as eqx
@@ -19,7 +20,13 @@ from .image_grid import ImageGrid
 __all__ = [
     "InterpolatedPositionEmbedding",
     "InterpolatedPositionEmbeddingConfig",
+    "PositionEmbeddingPadding",
 ]
+
+
+class PositionEmbeddingPadding(StrEnum):
+    BORDER = "nearest"
+    ZEROS = "constant"
 
 
 @dataclass(frozen=True)
@@ -28,6 +35,7 @@ class InterpolatedPositionEmbeddingConfig(LalamoConfig):
 
     num_positions: int
     align_corners: bool
+    padding: PositionEmbeddingPadding = PositionEmbeddingPadding.BORDER
 
     def __post_init__(self) -> None:
         if math.isqrt(self.num_positions) ** 2 != self.num_positions:
@@ -63,7 +71,7 @@ class InterpolatedPositionEmbedding(LalamoModule[InterpolatedPositionEmbeddingCo
                     (cols.astype(np.float32) + 0.5) * (side / grid.width_in_patches) - 0.5,
                 )
             blended = jax.vmap(
-                partial(map_coordinates, coordinates=coordinates, order=1, mode="nearest"),
+                partial(map_coordinates, coordinates=coordinates, order=1, mode=self.config.padding.value),
                 in_axes=2,
                 out_axes=1,
             )(table).astype(self.table.dtype)
