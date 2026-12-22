@@ -1,3 +1,4 @@
+from .haf4 import HAF4Matrix, HAF4Spec
 from .hybrid import HybridMatrix, HybridSpec
 from .i3_s4 import I3S4Matrix, I3S4Spec
 from .int import IntMatrix, IntMatrixForInference, IntMatrixForTraining, IntSpec
@@ -24,6 +25,8 @@ from .quantized_spec import QuantizedSpec
 from .tail_biting_trellis import TailBitingTrellisMatrix, TailBitingTrellisSpec
 
 __all__ = [
+    "HAF4Matrix",
+    "HAF4Spec",
     "HybridMatrix",
     "HybridSpec",
     "I3S4Matrix",
