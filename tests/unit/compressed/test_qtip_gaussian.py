@@ -97,6 +97,7 @@ def test_kronecker_transform_matches_explicit_kronecker_product() -> None:
         (QtipGaussianSpec(2, 4, 0, CODEBOOK), 34),
         (QtipGaussianSpec(2, 6, 0, CODEBOOK), 50),
         (QtipGaussianSpec(2, 8, 0, CODEBOOK), 65),
+        (QtipGaussianSpec(2, 9, 0, CODEBOOK), 73),
         (QtipGaussianSpec(4, 8, 0, CODEBOOK), 33),
         (QtipGaussianSpec(4, 6, 64, CODEBOOK), 32),
         (QtipGaussianSpec(4, 7, 64, CODEBOOK), 32),
