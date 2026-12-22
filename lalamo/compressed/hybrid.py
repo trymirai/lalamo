@@ -8,7 +8,7 @@ from jaxtyping import Array, DTypeLike, Float, Key, UInt32
 from lalamo.module import Keychain
 from lalamo.preconditioner import Preconditioner
 from lalamo.utils.dummy_array import supports_dummy_arrays
-from lalamo.utils.sharding import ShardingConfig
+from lalamo.utils.sharding import ShardingConfig, with_sharding
 from lalamo.weight_matrix import (
     CompressionImplementation,
     EmbeddingMatrix,
@@ -45,7 +45,7 @@ class HybridSpec(WeightMatrixSpec):
         sharding_config: ShardingConfig,
         is_sharded: bool = True,
     ) -> "HybridMatrix":
-        *_, output_dim, input_dim = weights.shape
+        *components, output_dim, input_dim = weights.shape
         if key is None and isinstance(weights, Tracer):
             key = jax.random.key(0)
 
@@ -95,14 +95,22 @@ class HybridSpec(WeightMatrixSpec):
         else:
             adapter = None
 
+        if processor is not None and components:
+            # Expert modules slice and vmap every array along their component axes, so the signs share their sharding.
+            *component_axes, _, _ = Layout.OUTPUT_INPUT.weight_partition(len(components), is_sharded=is_sharded)
+            signs_sharding = sharding_config.resolve_sharding((*component_axes, None))
+            processor = jax.tree.map(
+                lambda signs: with_sharding(signs, signs_sharding),
+                processor.with_components(tuple(components)),
+            )
+
         return HybridMatrix(
             spec=self,
             sharding_config=sharding_config,
             is_sharded=is_sharded,
             quantized=quantized,
             adapter=adapter,
-            # Expert modules slice and vmap every array along their component axes.
-            incoherence_signs=None if processor is None else processor.with_components(weights.shape[:-2]),
+            incoherence_signs=processor,
         )
 
 

@@ -6,8 +6,10 @@ from typing import Generic, Literal, Self, TypeVar
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+from einops import rearrange
 from jax.lax import DotAlgorithmPreset
-from jaxtyping import Array, Float, Int, Key
+from jax.sharding import NamedSharding, PartitionSpec
+from jaxtyping import Array, Float, Int, Key, UInt32
 
 from lalamo.exportable import Exportable, ExportResults
 from lalamo.kernels.hadamard import hadamard_transform
@@ -15,7 +17,7 @@ from lalamo.module import field
 from lalamo.preconditioner import Preconditioner
 from lalamo.utils.parameter_path import ParameterPath
 from lalamo.utils.registry_abc import RegistryABC
-from lalamo.utils.sharding import ShardingConfig, sharding_of
+from lalamo.utils.sharding import ShardingConfig, sharding_of, with_sharding
 
 __all__ = [
     "HadamardProcessor",
@@ -25,6 +27,7 @@ __all__ = [
     "IncoherenceProcessorSpec",
     "KroneckerProcessor",
     "KroneckerSpec",
+    "PackedHadamardSpec",
     "kronecker_transform",
 ]
 
@@ -96,6 +99,16 @@ def _random_signs(channels: int, key: Key[Array, ""], sharding_config: ShardingC
     return jax.device_put(signs, sharding_config.make_sharding((None,)))
 
 
+def _pack_signs(signs: Int[Array, "*components channels"]) -> UInt32[Array, "*components words"]:
+    flags = rearrange((signs < 0).astype(jnp.uint32), "... (words bits) -> ... words bits", bits=32)
+    return (flags << jnp.arange(32, dtype=jnp.uint32)).sum(-1, dtype=jnp.uint32)
+
+
+def _unpack_signs(words: UInt32[Array, "*components words"]) -> Int[Array, "*components channels"]:
+    flags = (words[..., None] >> jnp.arange(32, dtype=jnp.uint32)) & 1
+    return 1 - 2 * rearrange(flags.astype(jnp.int32), "... words bits -> ... (words bits)")
+
+
 def _hadamard_transform_output_axis(
     inputs: Float[Array, "*components out_channels in_channels"], block_size: Literal[32, 64, 128]
 ) -> Float[Array, "*components out_channels in_channels"]:
@@ -137,15 +150,24 @@ class HadamardSpec(IncoherenceProcessorSpec):
         return HadamardProcessor(self, input_signs, output_signs)
 
 
+@dataclass(frozen=True)
+class PackedHadamardSpec(HadamardSpec):
+    """Stores the signs as bits."""
+
+
 class HadamardProcessor(Exportable, IncoherenceProcessor[HadamardSpec]):
     input_signs: Int[Array, "*components in_channels"] | None = field(trainable=False)
     output_signs: Int[Array, "*components out_channels"] | None = field(trainable=False)
 
     def export(self) -> ExportResults:
         arrays, metadata = super().export()
-        if self.input_signs is None:
+        if isinstance(self.spec, PackedHadamardSpec):
+            return ExportResults({name: _pack_signs(signs) for name, signs in arrays.items()}, metadata)
+        if self.input_signs is None or self.input_signs.ndim == 1:
             return ExportResults(arrays, metadata)
-        first_row = self.input_signs.reshape(-1, self.input_signs.shape[-1])[0]
+        *_, input_channels = self.input_signs.shape
+        replicated = NamedSharding(sharding_of(self.input_signs).mesh, PartitionSpec(*(None,) * self.input_signs.ndim))
+        first_row = with_sharding(self.input_signs, replicated).reshape(-1, input_channels)[0]
         return ExportResults({**arrays, "input_signs": first_row}, metadata)
 
     def load_exported(
@@ -154,10 +176,17 @@ class HadamardProcessor(Exportable, IncoherenceProcessor[HadamardSpec]):
         *,
         prefix: ParameterPath | None = None,
     ) -> Self:
-        if self.input_signs is None:
-            return super().load_exported(exported_data, prefix=prefix)
         if prefix is None:
             prefix = ParameterPath()
+        if isinstance(self.spec, PackedHadamardSpec):
+            unpacked: dict[str, Array] = {
+                prefix / name: _unpack_signs(exported_data.arrays[prefix / name])
+                for name, signs in (("input_signs", self.input_signs), ("output_signs", self.output_signs))
+                if signs is not None
+            }
+            return super().load_exported(ExportResults(unpacked, exported_data.metadata), prefix=prefix)
+        if self.input_signs is None:
+            return super().load_exported(exported_data, prefix=prefix)
         input_signs_path = prefix / "input_signs"
         stored_row = exported_data.arrays[input_signs_path]
         # Only a single stored row fits: a row per component would gain an extra axis.
