@@ -1,15 +1,7 @@
 from .hybrid import HybridMatrix, HybridSpec
-from .i3_s4 import I3S4Matrix, I3S4Spec
 from .int import IntMatrix, IntMatrixForInference, IntMatrixForTraining, IntSpec
 from .interleaved_rows import InterleavedRowsMatrix, InterleavedRowsSpec
 from .lattice import LatticeMatrix, LatticeSpec
-from .lloyd_max import (
-    LloydMaxMatrix,
-    LloydMaxMatrixForInference,
-    LloydMaxMatrixForTraining,
-    LloydMaxSpec,
-)
-from .low_rank import LowRankMatrix, LowRankSpec
 from .microfloat import (
     MicrofloatMatrix,
     MicrofloatMatrixForInference,
@@ -26,8 +18,6 @@ from .tail_biting_trellis import TailBitingTrellisMatrix, TailBitingTrellisSpec
 __all__ = [
     "HybridMatrix",
     "HybridSpec",
-    "I3S4Matrix",
-    "I3S4Spec",
     "IntMatrix",
     "IntMatrixForInference",
     "IntMatrixForTraining",
@@ -36,12 +26,6 @@ __all__ = [
     "InterleavedRowsSpec",
     "LatticeMatrix",
     "LatticeSpec",
-    "LloydMaxMatrix",
-    "LloydMaxMatrixForInference",
-    "LloydMaxMatrixForTraining",
-    "LloydMaxSpec",
-    "LowRankMatrix",
-    "LowRankSpec",
     "MLXMatrix",
     "MLXMatrixForInference",
     "MLXMatrixForTraining",
