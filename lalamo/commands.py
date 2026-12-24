@@ -20,7 +20,7 @@ from lalamo.model_import.common import (
     import_model,
 )
 from lalamo.model_import.loaders.confidence_head_loader import load_confidence_head
-from lalamo.model_import.loaders.dflash_loader import load_hf_dflash_draft_model
+from lalamo.model_import.loaders.dflash_loader import load_hf_dflash_draft_and_selector
 from lalamo.model_import.loaders.weaver_loader import load_weaver
 from lalamo.model_import.remote_registry import RegistryModel, RegistryModelFile
 from lalamo.modules import DFlashSpeculator, DFlashSpeculatorConfig
@@ -201,16 +201,14 @@ def convert_speculator(
     dtype: DType | None = None,
     *,
     confidence_head_repo_id: str | None = None,
-    num_target_layers: int | None = None,
 ) -> None:
     sharding_config = ShardingConfig.replicated()
     effective_dtype = (dtype or DType.BFLOAT16).jax_dtype
 
     dflash_path = Path(snapshot_download(dflash_repo_id, allow_patterns=["config.json", "*.safetensors"]))
-    draft_model, adapter = load_hf_dflash_draft_model(
+    draft_model, adapter = load_hf_dflash_draft_and_selector(
         dflash_path,
         sharding_config=sharding_config,
-        num_target_layers=num_target_layers,
         dtype=effective_dtype,
     )
 

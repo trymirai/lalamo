@@ -1,6 +1,5 @@
 from collections.abc import Mapping
 from contextlib import ExitStack
-from dataclasses import replace
 from pathlib import Path
 
 import jax.numpy as jnp
@@ -25,7 +24,7 @@ __all__ = [
     "load_candidate_selector",
     "load_dflash_draft_model",
     "load_dflash_sublayer_transform",
-    "load_hf_dflash_draft_model",
+    "load_hf_dflash_draft_and_selector",
 ]
 
 
@@ -169,18 +168,15 @@ def load_candidate_selector(
     )
 
 
-def load_hf_dflash_draft_model(
+def load_hf_dflash_draft_and_selector(
     hf_model_dir: Path | str,
     *,
     sharding_config: ShardingConfig,
-    num_target_layers: int | None = None,
     dtype: DTypeLike | None = None,
     implementation: CompressionImplementation = CompressionImplementation.INFERENCE,
 ) -> tuple[DFlashDraftModel, CandidateSelector | None]:
     hf_model_dir = Path(hf_model_dir)
     config = HFDFlashConfig.from_json(hf_model_dir / "config.json")
-    if num_target_layers is not None:
-        config = replace(config, num_target_layers=num_target_layers)
     initializer = EmptyInitializer(dtype, sharding_config)
     template = config.to_dflash_draft_config().init(initializer)
     selector_config = config.to_candidate_selector_config()

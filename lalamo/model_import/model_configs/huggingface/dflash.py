@@ -136,7 +136,7 @@ class HFDFlashConfig:
     tie_word_embeddings: bool
     attention_bias: bool
     block_size: int
-    num_target_layers: int | None
+    num_target_layers: int
     vocab_size: int
     dflash_config: HFDFlashInnerConfig
     head_dim: int
@@ -166,9 +166,6 @@ class HFDFlashConfig:
         rope_parameters = config.pop("rope_parameters", None)
         if rope_parameters is not None:
             config["rope_theta"] = cls._converter.structure(rope_parameters, DFlashRopeParameters).rope_theta
-        rope_scaling = config.get("rope_scaling")
-        if isinstance(rope_scaling, dict) and rope_scaling.get("rope_type") == "default":
-            config["rope_scaling"] = None
         return cls._converter.structure(config, cls)
 
     def _rope_config(self, max_sequence_length: int) -> RoPEConfig:
@@ -226,8 +223,6 @@ class HFDFlashConfig:
 
     def to_dflash_draft_config(self) -> DFlashDraftConfig:
         (architecture,) = self.architectures
-        if self.num_target_layers is None:
-            raise ValueError("The DFlash config does not define num_target_layers, so it has to be passed explicitly.")
         assert self.dflash_config.target_layer_ids
         assert all(0 <= layer_id < self.num_target_layers for layer_id in self.dflash_config.target_layer_ids)
 

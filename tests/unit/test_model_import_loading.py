@@ -21,7 +21,7 @@ from lalamo.compressed.mlx import MLXMatrixForInference, MLXMatrixForTraining
 from lalamo.initializer import EmptyInitializer, Initializer, RandomInitializer
 from lalamo.main import app
 from lalamo.model import Model, ModelConfig
-from lalamo.model_import.loaders.dflash_loader import load_dflash_sublayer_transform, load_hf_dflash_draft_model
+from lalamo.model_import.loaders.dflash_loader import load_dflash_sublayer_transform, load_hf_dflash_draft_and_selector
 from lalamo.model_import.loaders.huggingface import (
     load_huggingface_classifier,
     load_input_embedding_matrix,
@@ -320,7 +320,7 @@ def test_convert_muse_glimmer_speculator(
     reshaped_config = HFDFlashConfig.from_json(config_path)
     sharding_config = ShardingConfig.replicated()
     with jax.set_mesh(sharding_config.mesh):
-        model, selector = load_hf_dflash_draft_model(
+        model, selector = load_hf_dflash_draft_and_selector(
             tmp_path,
             sharding_config=sharding_config,
             dtype=jnp.bfloat16,
@@ -397,8 +397,6 @@ def test_convert_dflash2_speculator(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         "hidden_size": DFLASH_MODEL_DIM,
         "intermediate_size": DFLASH_HIDDEN_DIM,
         "head_dim": DFLASH_HEAD_DIM,
-        "num_target_layers": None,
-        "rope_scaling": {"rope_type": "default", "rope_theta": 10_000.0},
     }
     with (tmp_path / "config.json").open("w") as config_file:
         json.dump(config, config_file)
@@ -425,9 +423,7 @@ def test_convert_dflash2_speculator(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     output_dir = tmp_path / "converted"
     sharding_config = ShardingConfig.replicated()
     with jax.set_mesh(sharding_config.mesh):
-        with pytest.raises(ValueError, match="num_target_layers"):
-            commands.convert_speculator("test/draft", output_dir)
-        commands.convert_speculator("test/draft", output_dir, num_target_layers=1)
+        commands.convert_speculator("test/draft", output_dir)
         restored = DFlashSpeculator.load(output_dir, sharding_config)
 
     selector = restored.adapter

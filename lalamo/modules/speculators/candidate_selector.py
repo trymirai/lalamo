@@ -2,6 +2,7 @@ from dataclasses import dataclass
 
 import jax
 import jax.numpy as jnp
+from einops import rearrange
 from jaxtyping import Array, Float, Int, UInt32
 
 from lalamo.initializer import Initializer
@@ -100,15 +101,15 @@ class CandidateSelector(DraftAdapter[CandidateSelectorConfig]):
             queries = predecessors.astype(jnp.float32) * hidden.astype(jnp.float32)
             scores = logits + jnp.einsum("br,bcr->bc", queries, successor_rows)
             winners = jnp.argmax(scores, axis=-1)
-            selected_ids = jax.vmap(lambda row, winner: row[winner])(ids, winners)
+            selected_ids = jnp.take_along_axis(ids, winners[:, None], axis=-1)[:, 0]
             return selected_ids, selected_ids
 
         _, selected = jax.lax.scan(
             step,
             last_token_ids.astype(jnp.uint32),
             jax.tree.map(
-                lambda array: jnp.swapaxes(array, 0, 1),
+                lambda array: rearrange(array, "batch depth ... -> depth batch ..."),
                 (projected, candidate_logits, candidate_ids, successors),
             ),
         )
-        return jnp.swapaxes(selected, 0, 1)
+        return rearrange(selected, "depth batch -> batch depth")
