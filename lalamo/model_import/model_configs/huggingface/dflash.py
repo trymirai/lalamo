@@ -11,6 +11,7 @@ from lalamo.modules.linear import LinearConfig
 from lalamo.modules.mlp import DenseMLPConfig
 from lalamo.modules.normalization import NormalizationConfig, UpcastMode
 from lalamo.modules.rope import RoPEConfig, UnscaledRoPEConfig, YARNRoPEConfig
+from lalamo.modules.speculators.candidate_selector import CandidateSelectorConfig
 from lalamo.modules.speculators.dflash import DFlashDraftConfig
 from lalamo.modules.token_mixers.attention import AttentionConfig
 from lalamo.modules.token_mixers.convolutions import SeparableCausalConvConfig
@@ -49,6 +50,10 @@ class HFDFlashInnerConfig:
     target_layer_ids: tuple[int, ...]
     conv_kernel_size: int | None = None
     conv_group_size: int | None = None
+    selector_rank: int | None = None
+    selector_top_k: int | None = None
+    output_multiplier: float | None = None
+    final_logit_softcapping: float | None = None
 
 
 @dataclass(frozen=True)
@@ -131,7 +136,7 @@ class HFDFlashConfig:
     tie_word_embeddings: bool
     attention_bias: bool
     block_size: int
-    num_target_layers: int
+    num_target_layers: int | None
     vocab_size: int
     dflash_config: HFDFlashInnerConfig
     head_dim: int
@@ -161,6 +166,9 @@ class HFDFlashConfig:
         rope_parameters = config.pop("rope_parameters", None)
         if rope_parameters is not None:
             config["rope_theta"] = cls._converter.structure(rope_parameters, DFlashRopeParameters).rope_theta
+        rope_scaling = config.get("rope_scaling")
+        if isinstance(rope_scaling, dict) and rope_scaling.get("rope_type") == "default":
+            config["rope_scaling"] = None
         return cls._converter.structure(config, cls)
 
     def _rope_config(self, max_sequence_length: int) -> RoPEConfig:
@@ -218,6 +226,8 @@ class HFDFlashConfig:
 
     def to_dflash_draft_config(self) -> DFlashDraftConfig:
         (architecture,) = self.architectures
+        if self.num_target_layers is None:
+            raise ValueError("The DFlash config does not define num_target_layers, so it has to be passed explicitly.")
         assert self.dflash_config.target_layer_ids
         assert all(0 <= layer_id < self.num_target_layers for layer_id in self.dflash_config.target_layer_ids)
 
@@ -296,4 +306,24 @@ class HFDFlashConfig:
             rope_config=rope_config,
             layer_configs=layer_configs,
             output_norm_config=norm_config,
+        )
+
+    def to_candidate_selector_config(self) -> CandidateSelectorConfig | None:
+        (architecture,) = self.architectures
+        if architecture != "DFlash2DraftModel":
+            return None
+        rank = self.dflash_config.selector_rank
+        candidate_pool_size = self.dflash_config.selector_top_k
+        if rank is None or candidate_pool_size is None:
+            raise ValueError("DFlash2DraftModel requires both selector_rank and selector_top_k.")
+        if self.dflash_config.output_multiplier not in (None, 1.0):
+            raise ValueError(f"Unsupported selector output_multiplier: {self.dflash_config.output_multiplier}.")
+        if self.dflash_config.final_logit_softcapping is not None:
+            raise ValueError("Selector logit soft capping is not supported.")
+        return CandidateSelectorConfig(
+            model_dim=self.hidden_size,
+            vocab_size=self.vocab_size,
+            rank=rank,
+            candidate_pool_size=candidate_pool_size,
+            projection_config=LinearConfig(),
         )

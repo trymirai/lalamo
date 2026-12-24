@@ -472,13 +472,17 @@ def speculator_convert(
     weaver: Annotated[
         str | None,
         Option(
-            help="Hugging Face repository ID of a Weaver checkpoint to bundle into the same speculator.",
-            show_default="No weaver, DFlash draft only",
+            help="Hugging Face repository ID of a Weaver checkpoint to bundle in place of a DFlash 2 selector.",
+            show_default="No weaver",
         ),
     ] = None,
     confidence_head: Annotated[
         str | None,
         Option(help="Hugging Face repository ID of a standalone confidence-head checkpoint to bundle."),
+    ] = None,
+    num_target_layers: Annotated[
+        int | None,
+        Option(help="Number of target model layers, for DFlash configs that leave it null."),
     ] = None,
     dtype: Annotated[
         DType | None,
@@ -510,7 +514,14 @@ def speculator_convert(
         shutil.rmtree(output_dir)
 
     console.print(f"🚀 Converting speculator model from [cyan]{dflash_repo_id}[/cyan]...")
-    _convert_speculator(dflash_repo_id, output_dir, weaver, dtype, confidence_head_repo_id=confidence_head)
+    _convert_speculator(
+        dflash_repo_id,
+        output_dir,
+        weaver,
+        dtype,
+        confidence_head_repo_id=confidence_head,
+        num_target_layers=num_target_layers,
+    )
     console.print(f"🧑‍🍳 Model successfully cooked and saved to [cyan]`{output_dir}`[/cyan]!")
 
 

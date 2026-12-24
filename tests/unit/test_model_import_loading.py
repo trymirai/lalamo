@@ -48,6 +48,7 @@ from lalamo.modules.mlp import (
     SoftmaxRouting,
 )
 from lalamo.modules.normalization import NormalizationConfig, UpcastMode
+from lalamo.modules.speculators.candidate_selector import CandidateSelector
 from lalamo.modules.speculators.confidence_head import ConfidenceHeadConfig, ConfidenceHeadTreeAttentionConfig
 from lalamo.modules.speculators.dflash import DFlashSpeculator
 from lalamo.modules.token_mixers.attention import Attention
@@ -319,7 +320,7 @@ def test_convert_muse_glimmer_speculator(
     reshaped_config = HFDFlashConfig.from_json(config_path)
     sharding_config = ShardingConfig.replicated()
     with jax.set_mesh(sharding_config.mesh):
-        model = load_hf_dflash_draft_model(
+        model, selector = load_hf_dflash_draft_model(
             tmp_path,
             sharding_config=sharding_config,
             dtype=jnp.bfloat16,
@@ -362,6 +363,7 @@ def test_convert_muse_glimmer_speculator(
         assert reshaped_config.sliding_window == 32
         assert reshaped_config.is_causal is False
 
+        assert selector is None
         assert model.context_norm.scales is not None
         assert model.output_norm.scales is not None
         assert np.array_equal(model.context_projection.weights.decompress(), weights["encoder.fc.weight"])
@@ -388,6 +390,55 @@ def test_convert_muse_glimmer_speculator(
         assert np.array_equal(layer.mixer.body.qkvg_projection.weights.decompress(), expected_qkv)
         assert np.array_equal(layer.mlp.body.up_projection.weights.decompress(), expected_up_gate)
         assert np.array_equal(model.state_kv_projection.weights.decompress(), expected_state_kv)
+
+
+def test_convert_dflash2_speculator(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = _dflash_hf_config(dflash2=True) | {
+        "hidden_size": DFLASH_MODEL_DIM,
+        "intermediate_size": DFLASH_HIDDEN_DIM,
+        "head_dim": DFLASH_HEAD_DIM,
+        "num_target_layers": None,
+        "rope_scaling": {"rope_type": "default", "rope_theta": 10_000.0},
+    }
+    with (tmp_path / "config.json").open("w") as config_file:
+        json.dump(config, config_file)
+    selector_weights = {
+        "candidate_selector.hidden_projection.weight": _dflash_tensor((2, DFLASH_MODEL_DIM), 1),
+        "candidate_selector.predecessor_codebook": _dflash_tensor((16, 2), 2),
+        "candidate_selector.successor_codebook": _dflash_tensor((16, 2), 3),
+    }
+    conv_weights = {
+        name: tensor
+        for path in ("layers.0.attention_conv", "layers.0.mlp_conv")
+        for name, tensor in {
+            f"{path}.base_kernel": _dflash_tensor((2, 2, DFLASH_MODEL_DIM), 4),
+            f"{path}.kernel_projection.weight": _dflash_tensor((2 * DFLASH_MODEL_DIM, DFLASH_MODEL_DIM), 5),
+        }.items()
+    }
+    draft_weights = _muse_glimmer_dflash_weights()
+    draft_weights["fc.weight"] = draft_weights.pop("encoder.fc.weight")[:, :DFLASH_MODEL_DIM]
+    draft_weights["hidden_norm.weight"] = draft_weights.pop("encoder.output_norm_enc.weight")
+    with (tmp_path / "model.safetensors").open("wb") as weights_file:
+        safe_write(weights_file, draft_weights | conv_weights | selector_weights)
+
+    monkeypatch.setattr(commands, "snapshot_download", lambda *_args, **_kwargs: str(tmp_path))
+    output_dir = tmp_path / "converted"
+    sharding_config = ShardingConfig.replicated()
+    with jax.set_mesh(sharding_config.mesh):
+        with pytest.raises(ValueError, match="num_target_layers"):
+            commands.convert_speculator("test/draft", output_dir)
+        commands.convert_speculator("test/draft", output_dir, num_target_layers=1)
+        restored = DFlashSpeculator.load(output_dir, sharding_config)
+
+    selector = restored.adapter
+    assert isinstance(selector, CandidateSelector)
+    assert (selector.config.rank, selector.config.candidate_pool_size) == (2, 2)
+    for actual, expected in zip(
+        (selector.hidden_projection.weights.decompress(), selector.predecessor_codebook, selector.successor_codebook),
+        selector_weights.values(),
+        strict=True,
+    ):
+        assert np.array_equal(actual, expected)
 
 
 def _classifier_template() -> Classifier:
