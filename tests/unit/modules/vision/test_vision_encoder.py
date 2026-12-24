@@ -1,3 +1,4 @@
+from dataclasses import replace
 from itertools import accumulate, pairwise
 
 import jax
@@ -5,17 +6,19 @@ import jax.numpy as jnp
 import pytest
 import torch
 
-from lalamo.initializer import EmptyInitializer
-from lalamo.modules.vision import ImageGrid
+from lalamo.initializer import EmptyInitializer, RandomInitializer
+from lalamo.modules.vision import ImageGrid, VisionWindowConfig
 from tests.common import assert_close, tolerance
 from tests.helpers import make_test_sharding_config
 
 from .common import (
     GRID_CASES,
+    TINY_ENCODER_CONFIG,
     hf_grid_thw,
     keychain,
     lalamo_encoder,
     random_patches,
+    sharding_config,
     tiny_hf_vision_model,
     to_jax,
     to_torch,
@@ -52,6 +55,18 @@ def test_frames_are_encoded_independently(grids: tuple[ImageGrid, ...]) -> None:
     )
     with tolerance(atol=1e-5, rtol=1e-5):
         assert_close(result=together, reference=independently, operation_name="Independent frames")
+
+
+def test_window_attention_isolates_patches_in_partial_edge_windows() -> None:
+    grids = (ImageGrid(1, 6, 10),)
+    config = replace(TINY_ENCODER_CONFIG, window_config=VisionWindowConfig(size_in_patches=4, layer_indices=(0, 1)))
+    encoder = config.init(RandomInitializer(jnp.float32, sharding_config(), key=jax.random.key(0)))
+    patches = random_patches(grids)
+    baseline = encoder(patches, grids, keychain=keychain()).outputs
+    # The bottom-right window is one merge block. Its changed patch can only affect that block.
+    perturbed = encoder(patches.at[-1].multiply(-2), grids, keychain=keychain()).outputs
+    assert jnp.array_equal(baseline[:-1], perturbed[:-1])
+    assert not jnp.allclose(baseline[-1], perturbed[-1])
 
 
 def test_rejects_unmergeable_grid() -> None:

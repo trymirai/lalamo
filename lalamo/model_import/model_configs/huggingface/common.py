@@ -85,6 +85,8 @@ def _quantization_tag(config_type: type) -> str:
 
 @dataclass(frozen=True)
 class HuggingFaceLMConfig(ForeignLMConfig):
+    _load_vision_encoder = staticmethod(load_qwen3_5_vision_encoder)
+
     _converter: ClassVar[cattrs.Converter] = cattrs.Converter()
     _converter.register_structure_hook(int | list[int], lambda v, _: v)
     configure_tagged_union(
@@ -120,7 +122,7 @@ class HuggingFaceLMConfig(ForeignLMConfig):
             implementation=implementation,
         )
         if model.vision_encoder is not None:
-            encoder = load_qwen3_5_vision_encoder(model.vision_encoder, weights_dict)
+            encoder = self._load_vision_encoder(model.vision_encoder, weights_dict)
             model = eqx.tree_at(lambda m: m.vision_encoder, model, encoder)
         return eqx.tree_at(lambda m: (m.decoder,), model, (decoder,))
 

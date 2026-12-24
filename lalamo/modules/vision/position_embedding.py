@@ -1,6 +1,7 @@
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
+from enum import StrEnum
 from functools import partial
 
 import equinox as eqx
@@ -19,7 +20,19 @@ from .image_grid import ImageGrid
 __all__ = [
     "InterpolatedPositionEmbedding",
     "InterpolatedPositionEmbeddingConfig",
+    "PositionEmbeddingGridOrder",
+    "PositionEmbeddingPadding",
 ]
+
+
+class PositionEmbeddingPadding(StrEnum):
+    BORDER = "nearest"
+    ZEROS = "constant"
+
+
+class PositionEmbeddingGridOrder(StrEnum):
+    HEIGHT_WIDTH = "height_width"
+    WIDTH_HEIGHT = "width_height"
 
 
 @dataclass(frozen=True)
@@ -28,6 +41,8 @@ class InterpolatedPositionEmbeddingConfig(LalamoConfig):
 
     num_positions: int
     align_corners: bool
+    padding: PositionEmbeddingPadding = PositionEmbeddingPadding.BORDER
+    grid_order: PositionEmbeddingGridOrder = PositionEmbeddingGridOrder.HEIGHT_WIDTH
 
     def __post_init__(self) -> None:
         if math.isqrt(self.num_positions) ** 2 != self.num_positions:
@@ -52,18 +67,22 @@ class InterpolatedPositionEmbedding(LalamoModule[InterpolatedPositionEmbeddingCo
         per_grid = []
         for grid in grids:
             rows, cols = grid.patch_coordinates(spatial_merge_size)
+            height, width = grid.height_in_patches, grid.width_in_patches
+            if self.config.grid_order is PositionEmbeddingGridOrder.WIDTH_HEIGHT:
+                rows, cols = np.divmod(rows * width + cols, height)
+                height, width = width, height
             if self.config.align_corners:
                 coordinates = (
-                    np.linspace(0, side - 1, grid.height_in_patches, dtype=np.float32)[rows],
-                    np.linspace(0, side - 1, grid.width_in_patches, dtype=np.float32)[cols],
+                    np.linspace(0, side - 1, height, dtype=np.float32)[rows],
+                    np.linspace(0, side - 1, width, dtype=np.float32)[cols],
                 )
             else:
                 coordinates = (
-                    (rows.astype(np.float32) + 0.5) * (side / grid.height_in_patches) - 0.5,
-                    (cols.astype(np.float32) + 0.5) * (side / grid.width_in_patches) - 0.5,
+                    (rows.astype(np.float32) + 0.5) * (side / height) - 0.5,
+                    (cols.astype(np.float32) + 0.5) * (side / width) - 0.5,
                 )
             blended = jax.vmap(
-                partial(map_coordinates, coordinates=coordinates, order=1, mode="nearest"),
+                partial(map_coordinates, coordinates=coordinates, order=1, mode=self.config.padding.value),
                 in_axes=2,
                 out_axes=1,
             )(table).astype(self.table.dtype)
