@@ -3,6 +3,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from math import prod
 from pathlib import Path
+from typing import Literal
 
 import equinox as eqx
 import jax
@@ -15,6 +16,7 @@ from tokenizers.models import WordLevel
 from typer.testing import CliRunner
 
 from lalamo import commands
+from lalamo.compressed.hybrid import HybridMatrix
 from lalamo.compressed.int import IntMatrixForInference, IntMatrixForTraining, IntSpec
 from lalamo.compressed.microfloat import MicrofloatMatrixForInference
 from lalamo.compressed.mlx import MLXMatrixForInference, MLXMatrixForTraining
@@ -50,12 +52,13 @@ from lalamo.modules.mlp import (
 from lalamo.modules.normalization import NormalizationConfig, UpcastMode
 from lalamo.modules.speculators.candidate_selector import CandidateSelector
 from lalamo.modules.speculators.confidence_head import ConfidenceHeadConfig, ConfidenceHeadTreeAttentionConfig
-from lalamo.modules.speculators.dflash import DFlashSpeculator
+from lalamo.modules.speculators.dflash import DFlashSpeculator, DFlashSpeculatorConfig
 from lalamo.modules.token_mixers.attention import Attention
 from lalamo.safetensors import safe_write
 from lalamo.utils.dummy_array import dummy_array
 from lalamo.utils.parameter_path import ParameterPath
 from lalamo.utils.sharding import ShardingConfig
+from lalamo.utils.surgery import select_nodes_of_type
 from lalamo.weight_matrix import (
     CompressionImplementation,
     FullPrecisionMatrix,
@@ -433,6 +436,39 @@ def test_convert_dflash2_speculator(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     )
     assert np.array_equal(selector.predecessor_codebook, weights["candidate_selector.predecessor_codebook"])
     assert np.array_equal(selector.successor_codebook, weights["candidate_selector.successor_codebook"])
+
+
+@pytest.mark.parametrize(("bits", "max_error"), [(4, 0.15), (8, 0.01)])
+def test_quantize_speculator(tmp_path: Path, bits: Literal[4, 8], max_error: float) -> None:
+    hf_config = replace(
+        HFDFlashConfig.from_dict(_dflash_hf_config(dflash2=True)),
+        hidden_size=64,
+        intermediate_size=128,
+        head_dim=32,
+        vocab_size=64,
+    )
+    selector_config = hf_config.to_candidate_selector_config()
+    assert selector_config is not None
+    config = DFlashSpeculatorConfig(
+        draft_config=hf_config.to_dflash_draft_config(),
+        adapter_config=replace(selector_config, rank=32),
+        confidence_head_config=CONFIDENCE_HEAD_CONFIG,
+    )
+    sharding_config = ShardingConfig.replicated()
+    with jax.set_mesh(sharding_config.mesh):
+        speculator = config.init(RandomInitializer(jnp.bfloat16, sharding_config, key=jax.random.key(0)))
+        speculator.save(tmp_path / "source")
+        commands.quantize_speculator(tmp_path / "source", tmp_path / "quantized", bits=bits, group_size=32)
+        quantized = DFlashSpeculator.load(tmp_path / "quantized", sharding_config)
+
+        assert eqx.tree_equal(quantized.confidence_head, speculator.confidence_head)
+        originals = select_nodes_of_type(WeightMatrix, (speculator.draft_model, speculator.adapter))
+        matrices = select_nodes_of_type(WeightMatrix, (quantized.draft_model, quantized.adapter))
+        for (_, original), (_, matrix) in zip(originals, matrices, strict=True):
+            assert isinstance(matrix, HybridMatrix)
+            weights = original.decompress().astype(jnp.float32)
+            error = matrix.decompress().astype(jnp.float32) - weights
+            assert jnp.linalg.norm(error) < max_error * jnp.linalg.norm(weights)
 
 
 def _classifier_template() -> Classifier:

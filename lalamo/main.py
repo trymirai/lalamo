@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from importlib.util import find_spec
 from pathlib import Path, PurePosixPath
-from typing import Annotated
+from typing import Annotated, Literal
 
 import jax
 import jax.profiler
@@ -38,6 +38,7 @@ from lalamo.commands import (
 from lalamo.commands import convert as _convert
 from lalamo.commands import convert_speculator as _convert_speculator
 from lalamo.commands import pull as _pull
+from lalamo.commands import quantize_speculator as _quantize_speculator
 from lalamo.inference import ContinuousBatchingConfig
 from lalamo.model_import import ModelSpec
 from lalamo.model_import.common import FileSpec
@@ -68,7 +69,7 @@ speculator_app = Typer(
     pretty_exceptions_show_locals=False,
     no_args_is_help=True,
 )
-app.add_typer(speculator_app, name="speculator", help="Convert DFlash and Weaver speculator models.")
+app.add_typer(speculator_app, name="speculator", help="Convert and quantize DFlash and Weaver speculator models.")
 
 
 class ModelParser(ParamType):
@@ -515,6 +516,32 @@ def speculator_convert(
     console.print(f"🚀 Converting speculator model from [cyan]{dflash_repo_id}[/cyan]...")
     _convert_speculator(dflash_repo_id, output_dir, weaver, dtype, confidence_head_repo_id=confidence_head)
     console.print(f"🧑‍🍳 Model successfully cooked and saved to [cyan]`{output_dir}`[/cyan]!")
+
+
+@speculator_app.command("quantize", help="Quantize a converted speculator with a Hadamard transform.")
+def speculator_quantize(
+    speculator_dir: Annotated[
+        Path,
+        Argument(help="Directory of the full-precision speculator.", metavar="SPECULATOR_DIR", exists=True),
+    ],
+    output_dir: Annotated[
+        Path,
+        Argument(help="Directory to save the quantized speculator to.", metavar="OUTPUT_DIR"),
+    ],
+    bits: Annotated[
+        Literal[4, 8],
+        Option(help="Number of bits per weight."),
+    ] = 4,
+    group_size: Annotated[
+        int,
+        Option(help="Number of weights that share a scale and a zero point."),
+    ] = 64,
+) -> None:
+    if output_dir.exists():
+        _error(f"Output directory {output_dir} already exists.")
+
+    _quantize_speculator(speculator_dir, output_dir, bits=bits, group_size=group_size)
+    console.print(f"🧑‍🍳 Quantized speculator saved to [cyan]`{output_dir}`[/cyan]!")
 
 
 @app.command(help="Pull a pre-converted model from the SDK repository.")

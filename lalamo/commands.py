@@ -1,14 +1,18 @@
 import shutil
 import tempfile
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Literal
 
+import jax
+import jax.numpy as jnp
 import requests
 import thefuzz.fuzz
 import thefuzz.process
 from huggingface_hub import snapshot_download
 
+from lalamo.compressed import HybridSpec, IntSpec
 from lalamo.model_import import ModelSpec
 from lalamo.model_import.common import (
     DownloadingFileEvent,
@@ -26,6 +30,8 @@ from lalamo.model_import.remote_registry import RegistryModel, RegistryModelFile
 from lalamo.modules import DFlashSpeculator, DFlashSpeculatorConfig
 from lalamo.utils.dtype import DType
 from lalamo.utils.sharding import ShardingConfig
+from lalamo.utils.surgery import map_nodes_of_type
+from lalamo.weight_matrix import FullPrecisionMatrix, WeightMatrix, WeightMatrixSpec
 
 
 @dataclass
@@ -243,3 +249,22 @@ def convert_speculator(
         confidence_head=confidence_head,
     )
     speculator.save(output_dir)
+
+
+def quantize_speculator(speculator_dir: Path, output_dir: Path, *, bits: Literal[4, 8], group_size: int) -> None:
+    sharding_config = ShardingConfig.replicated()
+    spec = HybridSpec(quantization_spec=IntSpec(bits=bits, group_size=group_size), adapter_spec=None)
+
+    def quantize(matrix: WeightMatrix[WeightMatrixSpec]) -> WeightMatrix[WeightMatrixSpec]:
+        if not isinstance(matrix, FullPrecisionMatrix):
+            raise TypeError(f"Expected a full-precision speculator, found {type(matrix).__name__}.")
+        weights = matrix.decompress().astype(jnp.float32)
+        return spec.compress(weights, key=jax.random.key(0), sharding_config=sharding_config).astype(matrix.dtype)
+
+    with jax.set_mesh(sharding_config.mesh):
+        speculator = DFlashSpeculator.load(speculator_dir, sharding_config)
+        replace(
+            speculator,
+            draft_model=map_nodes_of_type(WeightMatrix, quantize, speculator.draft_model),
+            adapter=map_nodes_of_type(WeightMatrix, quantize, speculator.adapter),
+        ).save(output_dir)
