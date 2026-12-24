@@ -4,20 +4,31 @@ import numpy as np
 import pytest
 import torch
 from jaxtyping import Array
+from transformers.models.muse_glimmer.configuration_muse_glimmer import MuseGlimmerVisionConfig
+from transformers.models.muse_glimmer.modeling_muse_glimmer import MuseGlimmerVisionPatchEmbedder
 
 from lalamo.modules.token_mixer import AttentionImplementation, MixerForwardPassConfig
-from lalamo.modules.vision import ImageGrid, VisionRoPEConfig
+from lalamo.modules.vision import (
+    ImageGrid,
+    InterpolatedPositionEmbedding,
+    InterpolatedPositionEmbeddingConfig,
+    PositionEmbeddingGridOrder,
+    PositionEmbeddingPadding,
+    VisionRoPEConfig,
+)
 from tests.common import assert_close, tolerance
 
 from .common import (
     GRID_CASES,
     hf_block,
     hf_cu_seqlens,
+    hf_grid_thw,
     hf_position_embeddings,
     hf_rotary_embeddings,
     keychain,
     lalamo_encoder,
     random_patches,
+    sharding_config,
     tiny_hf_vision_model,
     to_jax,
     to_torch,
@@ -64,6 +75,39 @@ def test_position_embedding(grids: tuple[ImageGrid, ...]) -> None:
     result = encoder.position_embedding(grids, encoder.config.spatial_merge_size)
     reference = hf_position_embeddings(tiny_hf_vision_model(), grids)
     _assert_matches(result, reference, "Position embedding")
+
+
+@pytest.mark.parametrize("grids", GRID_PARAMS)
+def test_muse_glimmer_position_embedding(grids: tuple[ImageGrid, ...]) -> None:
+    config = MuseGlimmerVisionConfig(pos_emb_height=8, pos_emb_width=8, hidden_size=16, patch_size=2)
+    torch.manual_seed(0)
+    embedder = MuseGlimmerVisionPatchEmbedder(config).eval()
+    position_embedding = InterpolatedPositionEmbedding(
+        config=InterpolatedPositionEmbeddingConfig(
+            num_positions=64,
+            align_corners=False,
+            padding=PositionEmbeddingPadding.ZEROS,
+            grid_order=PositionEmbeddingGridOrder.WIDTH_HEIGHT,
+        ),
+        sharding_config=sharding_config(),
+        table=to_jax(embedder.position_embedding_table.weight),
+    )
+    # Zero pixels leave only the position embeddings, since the patch projection has no biases.
+    num_patches = sum(grid.num_patches for grid in grids)
+    reference = embedder(torch.zeros(num_patches, embedder.patch_embedding.in_features), hf_grid_thw(grids))
+
+    # Glimmer keeps patches in raster order until its final merge, while lalamo orders them by merge block.
+    frames = [grid for grid in grids for _ in range(grid.num_frames)]
+    offsets = np.cumsum([0, *(grid.patches_per_frame for grid in frames)])[:-1]
+    coordinates = [grid.patch_coordinates(config.merge_size) for grid in frames]
+    raster_indices = np.concatenate(
+        [
+            offset + rows * grid.width_in_patches + cols
+            for offset, grid, (rows, cols) in zip(offsets, frames, coordinates, strict=True)
+        ],
+    )
+    result = position_embedding(grids, config.merge_size)
+    _assert_matches(result, reference[torch.from_numpy(raster_indices)], "Muse Glimmer position embedding")
 
 
 @pytest.mark.parametrize("grids", GRID_PARAMS)

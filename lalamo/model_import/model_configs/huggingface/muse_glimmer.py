@@ -21,6 +21,7 @@ from lalamo.modules.vision import (
     ImageResizeToTokenBudgetConfig,
     ImageSolidBackgroundConfig,
     InterpolatedPositionEmbeddingConfig,
+    PositionEmbeddingGridOrder,
     PositionEmbeddingPadding,
     RgbColor,
     VisionConfig,
@@ -293,6 +294,7 @@ class HFMuseGlimmer15Config(HFMuseGlimmerConfig):
                     num_positions=vision.pos_emb_height**2,
                     align_corners=False,
                     padding=PositionEmbeddingPadding.ZEROS,
+                    grid_order=PositionEmbeddingGridOrder.WIDTH_HEIGHT,
                 ),
                 rope_config=VisionRoPEConfig(
                     base=vision.rope_parameters.rope_theta, head_dim=head_dim, position_offset=1

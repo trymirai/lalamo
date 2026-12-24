@@ -10,6 +10,7 @@ from .image_resize import ImageResizeConfig, ImageResizePaddingConfig, ImageResi
 from .position_embedding import (
     InterpolatedPositionEmbedding,
     InterpolatedPositionEmbeddingConfig,
+    PositionEmbeddingGridOrder,
     PositionEmbeddingPadding,
 )
 from .vision import VisionConfig
@@ -36,6 +37,7 @@ __all__ = [
     "ImageSolidBackgroundConfig",
     "InterpolatedPositionEmbedding",
     "InterpolatedPositionEmbeddingConfig",
+    "PositionEmbeddingGridOrder",
     "PositionEmbeddingPadding",
     "PreprocessedImages",
     "RgbColor",
