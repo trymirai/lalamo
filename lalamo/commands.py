@@ -1,7 +1,9 @@
+import json
 import shutil
 import tempfile
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 from typing import Literal
 
@@ -12,7 +14,9 @@ import thefuzz.fuzz
 import thefuzz.process
 from huggingface_hub import snapshot_download
 
-from lalamo.compressed import HybridSpec, IntSpec
+from lalamo.compressed import HybridSpec, InterleavedRowsSpec, IntSpec
+from lalamo.compressed.incoherence import HadamardSpec, IncoherenceProcessingMode
+from lalamo.model import BaseModel, Model
 from lalamo.model_import import ModelSpec
 from lalamo.model_import.common import (
     DownloadingFileEvent,
@@ -28,10 +32,11 @@ from lalamo.model_import.loaders.dflash_loader import load_hf_dflash_draft_and_s
 from lalamo.model_import.loaders.weaver_loader import load_weaver
 from lalamo.model_import.remote_registry import RegistryModel, RegistryModelFile
 from lalamo.modules import DFlashSpeculator, DFlashSpeculatorConfig
+from lalamo.modules.speculator import Speculator, SpeculatorConfig
 from lalamo.utils.dtype import DType
 from lalamo.utils.sharding import ShardingConfig
-from lalamo.utils.surgery import map_nodes_of_type
-from lalamo.weight_matrix import FullPrecisionMatrix, WeightMatrix, WeightMatrixSpec
+from lalamo.utils.surgery import map_nodes_of_type_with_path, select_nodes_of_type
+from lalamo.weight_matrix import FullPrecisionSpec, Layout, WeightMatrix, WeightMatrixSpec
 
 
 @dataclass
@@ -251,20 +256,82 @@ def convert_speculator(
     speculator.save(output_dir)
 
 
-def quantize_speculator(speculator_dir: Path, output_dir: Path, *, bits: Literal[4, 8], group_size: int) -> None:
-    sharding_config = ShardingConfig.replicated()
-    spec = HybridSpec(quantization_spec=IntSpec(bits=bits, group_size=group_size), adapter_spec=None)
+class QuantizationFormat(StrEnum):
+    INT4 = "int4"
+    INT8 = "int8"
 
-    def quantize(matrix: WeightMatrix[WeightMatrixSpec]) -> WeightMatrix[WeightMatrixSpec]:
-        if not isinstance(matrix, FullPrecisionMatrix):
-            raise TypeError(f"Expected a full-precision speculator, found {type(matrix).__name__}.")
+    def make_spec(self, group_size: int, layout: Layout) -> WeightMatrixSpec:
+        match self:
+            case QuantizationFormat.INT4:
+                return IntSpec(bits=4, group_size=group_size, layout=layout)
+            case QuantizationFormat.INT8:
+                return IntSpec(bits=8, group_size=group_size, is_symmetric=True, layout=layout)
+
+
+FULL_PRECISION_PARTS = frozenset(
+    ("confidence_head", "gate", "injection", "message_gates", "patch_embedding", "readout", "router"),
+)
+
+
+def _load_converted(model_dir: Path, sharding_config: ShardingConfig) -> BaseModel:
+    with (model_dir / "config.json").open() as config_file:
+        config_type = json.load(config_file)["type"]
+    if config_type in {config.__name__ for config in SpeculatorConfig.__descendants__()}:
+        return Speculator.load(model_dir, sharding_config)
+    return Model.load(model_dir, sharding_config)
+
+
+def quantize(
+    model_dir: Path,
+    output_dir: Path,
+    quantization_format: QuantizationFormat,
+    *,
+    group_size: int,
+    hadamard_block_size: Literal[32, 64, 128] | None = 32,
+    full_precision_parts: frozenset[str] = frozenset(),
+) -> None:
+    sharding_config = ShardingConfig.replicated()
+
+    def quantize_matrix(
+        path: tuple[str, ...],
+        matrix: WeightMatrix[WeightMatrixSpec],
+    ) -> WeightMatrix[WeightMatrixSpec]:
+        parts = [part.removeprefix(".") for part in path]
+        if not (FULL_PRECISION_PARTS | full_precision_parts).isdisjoint(parts):
+            return matrix
+
+        name = ".".join(parts)
+        match matrix.spec:
+            case FullPrecisionSpec(layout=layout) | InterleavedRowsSpec(quantization_spec=None, layout=layout):
+                pass
+            case spec:
+                raise TypeError(f"{name} is already quantized with {spec}.")
+
+        if layout == Layout.INPUT_OUTPUT:
+            processing_mode = IncoherenceProcessingMode.OUTPUT
+        elif parts[-1] == "output_embedding":
+            processing_mode = IncoherenceProcessingMode.INPUT
+        else:
+            processing_mode = IncoherenceProcessingMode.INPUT_OUTPUT
+        spec = quantization_format.make_spec(group_size, layout)
+        if hadamard_block_size is not None:
+            spec = HybridSpec(
+                quantization_spec=spec,
+                adapter_spec=None,
+                incoherence_spec=HadamardSpec(block_size=hadamard_block_size, processing_mode=processing_mode),
+            )
         weights = matrix.decompress().astype(jnp.float32)
-        return spec.compress(weights, key=jax.random.key(0), sharding_config=sharding_config).astype(matrix.dtype)
+        try:
+            quantized = spec.compress(weights, key=jax.random.key(0), sharding_config=sharding_config)
+        except (TypeError, ValueError) as error:
+            raise ValueError(f"Cannot quantize {name} of shape {weights.shape} with {spec}.") from error
+        return quantized.astype(matrix.dtype)
 
     with jax.set_mesh(sharding_config.mesh):
-        speculator = DFlashSpeculator.load(speculator_dir, sharding_config)
-        replace(
-            speculator,
-            draft_model=map_nodes_of_type(WeightMatrix, quantize, speculator.draft_model),
-            adapter=map_nodes_of_type(WeightMatrix, quantize, speculator.adapter),
-        ).save(output_dir)
+        model = _load_converted(model_dir, sharding_config)
+        available_parts = {
+            part.removeprefix(".") for path, _ in select_nodes_of_type(WeightMatrix, model) for part in path
+        }
+        if unknown_parts := full_precision_parts - available_parts:
+            raise ValueError(f"The model has no parts named {', '.join(sorted(unknown_parts))}.")
+        map_nodes_of_type_with_path(WeightMatrix, quantize_matrix, model).save(output_dir)

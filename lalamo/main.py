@@ -33,12 +33,13 @@ from lalamo.audio.utils import play_mono_audio
 from lalamo.commands import (
     ConversionCallbacks,
     PullCallbacks,
+    QuantizationFormat,
     _suggest_similar_models,
 )
 from lalamo.commands import convert as _convert
 from lalamo.commands import convert_speculator as _convert_speculator
 from lalamo.commands import pull as _pull
-from lalamo.commands import quantize_speculator as _quantize_speculator
+from lalamo.commands import quantize as _quantize
 from lalamo.inference import ContinuousBatchingConfig
 from lalamo.model_import import ModelSpec
 from lalamo.model_import.common import FileSpec
@@ -69,7 +70,7 @@ speculator_app = Typer(
     pretty_exceptions_show_locals=False,
     no_args_is_help=True,
 )
-app.add_typer(speculator_app, name="speculator", help="Convert and quantize DFlash and Weaver speculator models.")
+app.add_typer(speculator_app, name="speculator", help="Convert DFlash and Weaver speculator models.")
 
 
 class ModelParser(ParamType):
@@ -518,30 +519,51 @@ def speculator_convert(
     console.print(f"🧑‍🍳 Model successfully cooked and saved to [cyan]`{output_dir}`[/cyan]!")
 
 
-@speculator_app.command("quantize", help="Quantize a converted speculator with a Hadamard transform.")
-def speculator_quantize(
-    speculator_dir: Annotated[
+@app.command(help="Quantize a converted full-precision model or speculator.")
+def quantize(
+    model_dir: Annotated[
         Path,
-        Argument(help="Directory of the full-precision speculator.", metavar="SPECULATOR_DIR", exists=True),
+        Argument(help="Directory of the converted model.", metavar="MODEL_DIR", exists=True),
     ],
     output_dir: Annotated[
         Path,
-        Argument(help="Directory to save the quantized speculator to.", metavar="OUTPUT_DIR"),
+        Argument(help="Directory to save the quantized model to.", metavar="OUTPUT_DIR"),
     ],
-    bits: Annotated[
-        Literal[4, 8],
-        Option(help="Number of bits per weight."),
-    ] = 4,
+    quantization_format: Annotated[
+        QuantizationFormat,
+        Option("--format", help="Format of the quantized weights."),
+    ] = QuantizationFormat.INT4,
     group_size: Annotated[
         int,
-        Option(help="Number of weights that share a scale and a zero point."),
+        Option(help="Number of weights that share quantization parameters."),
     ] = 64,
+    hadamard_block_size: Annotated[
+        Literal[0, 32, 64, 128],
+        Option(help="Block size of the Hadamard transform applied before quantization. Use 0 to disable it."),
+    ] = 32,
+    full_precision: Annotated[
+        list[str] | None,
+        Option(
+            help=(
+                "Name of a model part to keep at full precision, such as vision_encoder. Can be repeated."
+                " Routers, gates and confidence heads are never quantized."
+            ),
+            show_default="None",
+        ),
+    ] = None,
 ) -> None:
     if output_dir.exists():
         _error(f"Output directory {output_dir} already exists.")
 
-    _quantize_speculator(speculator_dir, output_dir, bits=bits, group_size=group_size)
-    console.print(f"🧑‍🍳 Quantized speculator saved to [cyan]`{output_dir}`[/cyan]!")
+    _quantize(
+        model_dir,
+        output_dir,
+        quantization_format,
+        group_size=group_size,
+        hadamard_block_size=hadamard_block_size or None,
+        full_precision_parts=frozenset(full_precision or ()),
+    )
+    console.print(f"🧑‍🍳 Quantized model saved to [cyan]`{output_dir}`[/cyan]!")
 
 
 @app.command(help="Pull a pre-converted model from the SDK repository.")
