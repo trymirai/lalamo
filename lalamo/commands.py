@@ -20,7 +20,7 @@ from lalamo.model_import.common import (
     import_model,
 )
 from lalamo.model_import.loaders.confidence_head_loader import load_confidence_head
-from lalamo.model_import.loaders.dflash_loader import load_hf_dflash_draft_model
+from lalamo.model_import.loaders.dflash_loader import load_hf_dflash_draft_and_selector
 from lalamo.model_import.loaders.weaver_loader import load_weaver
 from lalamo.model_import.remote_registry import RegistryModel, RegistryModelFile
 from lalamo.modules import DFlashSpeculator, DFlashSpeculatorConfig
@@ -206,20 +206,19 @@ def convert_speculator(
     effective_dtype = (dtype or DType.BFLOAT16).jax_dtype
 
     dflash_path = Path(snapshot_download(dflash_repo_id, allow_patterns=["config.json", "*.safetensors"]))
-    draft_model = load_hf_dflash_draft_model(
+    draft_model, adapter = load_hf_dflash_draft_and_selector(
         dflash_path,
         sharding_config=sharding_config,
         dtype=effective_dtype,
     )
 
-    weaver = None
     if weaver_repo_id is not None:
         weaver_dir = Path(snapshot_download(weaver_repo_id, allow_patterns=["*.pth"]))
         checkpoints = sorted(weaver_dir.rglob("*.pth"))
         if len(checkpoints) != 1:
             found = ", ".join(str(checkpoint.relative_to(weaver_dir)) for checkpoint in checkpoints) or "none"
             raise ValueError(f"Expected exactly one .pth checkpoint in '{weaver_repo_id}', found: {found}.")
-        weaver = load_weaver(checkpoints[0], sharding_config, dtype=effective_dtype)
+        adapter = load_weaver(checkpoints[0], sharding_config, dtype=effective_dtype)
 
     confidence_head = None
     confidence_head_config = None
@@ -235,12 +234,12 @@ def convert_speculator(
     speculator = DFlashSpeculator(
         config=DFlashSpeculatorConfig(
             draft_config=draft_model.config,
-            adapter_config=weaver.config if weaver is not None else None,
+            adapter_config=adapter.config if adapter is not None else None,
             confidence_head_config=confidence_head_config,
         ),
         sharding_config=sharding_config,
         draft_model=draft_model,
-        adapter=weaver,
+        adapter=adapter,
         confidence_head=confidence_head,
     )
     speculator.save(output_dir)

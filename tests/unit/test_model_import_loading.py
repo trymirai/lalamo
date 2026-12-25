@@ -21,7 +21,7 @@ from lalamo.compressed.mlx import MLXMatrixForInference, MLXMatrixForTraining
 from lalamo.initializer import EmptyInitializer, Initializer, RandomInitializer
 from lalamo.main import app
 from lalamo.model import Model, ModelConfig
-from lalamo.model_import.loaders.dflash_loader import load_dflash_sublayer_transform, load_hf_dflash_draft_model
+from lalamo.model_import.loaders.dflash_loader import load_dflash_sublayer_transform, load_hf_dflash_draft_and_selector
 from lalamo.model_import.loaders.huggingface import (
     load_huggingface_classifier,
     load_input_embedding_matrix,
@@ -48,6 +48,7 @@ from lalamo.modules.mlp import (
     SoftmaxRouting,
 )
 from lalamo.modules.normalization import NormalizationConfig, UpcastMode
+from lalamo.modules.speculators.candidate_selector import CandidateSelector
 from lalamo.modules.speculators.confidence_head import ConfidenceHeadConfig, ConfidenceHeadTreeAttentionConfig
 from lalamo.modules.speculators.dflash import DFlashSpeculator
 from lalamo.modules.token_mixers.attention import Attention
@@ -110,7 +111,7 @@ def _dflash_hf_config(*, dflash2: bool) -> dict[str, object]:
                 "conv_kernel_size": 2,
                 "conv_group_size": 2,
                 "selector_rank": 2,
-                "selector_top_k": 2,
+                "selector_top_k": 4,
             },
         )
     config: dict[str, object] = {
@@ -319,7 +320,7 @@ def test_convert_muse_glimmer_speculator(
     reshaped_config = HFDFlashConfig.from_json(config_path)
     sharding_config = ShardingConfig.replicated()
     with jax.set_mesh(sharding_config.mesh):
-        model = load_hf_dflash_draft_model(
+        model, selector = load_hf_dflash_draft_and_selector(
             tmp_path,
             sharding_config=sharding_config,
             dtype=jnp.bfloat16,
@@ -362,6 +363,7 @@ def test_convert_muse_glimmer_speculator(
         assert reshaped_config.sliding_window == 32
         assert reshaped_config.is_causal is False
 
+        assert selector is None
         assert model.context_norm.scales is not None
         assert model.output_norm.scales is not None
         assert np.array_equal(model.context_projection.weights.decompress(), weights["encoder.fc.weight"])
@@ -388,6 +390,49 @@ def test_convert_muse_glimmer_speculator(
         assert np.array_equal(layer.mixer.body.qkvg_projection.weights.decompress(), expected_qkv)
         assert np.array_equal(layer.mlp.body.up_projection.weights.decompress(), expected_up_gate)
         assert np.array_equal(model.state_kv_projection.weights.decompress(), expected_state_kv)
+
+
+def test_convert_dflash2_speculator(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = _dflash_hf_config(dflash2=True) | {
+        "hidden_size": DFLASH_MODEL_DIM,
+        "intermediate_size": DFLASH_HIDDEN_DIM,
+        "head_dim": DFLASH_HEAD_DIM,
+    }
+    with (tmp_path / "config.json").open("w") as config_file:
+        json.dump(config, config_file)
+    draft_weights = _muse_glimmer_dflash_weights()
+    draft_weights["fc.weight"] = draft_weights.pop("encoder.fc.weight")[:, :DFLASH_MODEL_DIM]
+    draft_weights["hidden_norm.weight"] = draft_weights.pop("encoder.output_norm_enc.weight")
+    weights = draft_weights | {
+        "layers.0.attention_conv.base_kernel": _dflash_tensor((2, 2, DFLASH_MODEL_DIM), 1),
+        "layers.0.attention_conv.kernel_projection.weight": _dflash_tensor(
+            (2 * DFLASH_MODEL_DIM, DFLASH_MODEL_DIM), 2
+        ),
+        "layers.0.mlp_conv.base_kernel": _dflash_tensor((2, 2, DFLASH_MODEL_DIM), 3),
+        "layers.0.mlp_conv.kernel_projection.weight": _dflash_tensor((2 * DFLASH_MODEL_DIM, DFLASH_MODEL_DIM), 4),
+        "candidate_selector.hidden_projection.weight": _dflash_tensor((2, DFLASH_MODEL_DIM), 5),
+        "candidate_selector.predecessor_codebook": _dflash_tensor((16, 2), 6),
+        "candidate_selector.successor_codebook": _dflash_tensor((16, 2), 7),
+    }
+    with (tmp_path / "model.safetensors").open("wb") as weights_file:
+        safe_write(weights_file, weights)
+
+    monkeypatch.setattr(commands, "snapshot_download", lambda *_args, **_kwargs: str(tmp_path))
+    output_dir = tmp_path / "converted"
+    sharding_config = ShardingConfig.replicated()
+    with jax.set_mesh(sharding_config.mesh):
+        commands.convert_speculator("test/draft", output_dir)
+        restored = DFlashSpeculator.load(output_dir, sharding_config)
+
+    selector = restored.adapter
+    assert isinstance(selector, CandidateSelector)
+    assert (selector.config.rank, selector.config.candidate_pool_size) == (2, 4)
+    assert np.array_equal(
+        selector.hidden_projection.weights.decompress(),
+        weights["candidate_selector.hidden_projection.weight"],
+    )
+    assert np.array_equal(selector.predecessor_codebook, weights["candidate_selector.predecessor_codebook"])
+    assert np.array_equal(selector.successor_codebook, weights["candidate_selector.successor_codebook"])
 
 
 def _classifier_template() -> Classifier:

@@ -10,6 +10,7 @@ from lalamo.initializer import EmptyInitializer
 from lalamo.model_import.common import _combine_weight_shards
 from lalamo.model_import.model_configs.huggingface.dflash import HFDFlashConfig
 from lalamo.model_import.origins import LocalOrigin, WeightFormat
+from lalamo.modules.speculators.candidate_selector import CandidateSelector
 from lalamo.modules.speculators.dflash import DFlashDraftModel
 from lalamo.modules.transformer_layer import TransformerLayerConv
 from lalamo.utils.parameter_path import ParameterPath
@@ -20,9 +21,10 @@ from lalamo.weight_matrix import CompressionImplementation
 from .huggingface import load_linear, load_rmsnorm, load_transformer_layer
 
 __all__ = [
+    "load_candidate_selector",
     "load_dflash_draft_model",
     "load_dflash_sublayer_transform",
-    "load_hf_dflash_draft_model",
+    "load_hf_dflash_draft_and_selector",
 ]
 
 
@@ -139,17 +141,45 @@ def load_dflash_draft_model(
     )
 
 
-def load_hf_dflash_draft_model(
+def load_candidate_selector(
+    module: CandidateSelector,
+    weights_dict: Mapping[str, Array],
+    path: ParameterPath,
+    *,
+    implementation: CompressionImplementation = CompressionImplementation.INFERENCE,
+) -> CandidateSelector:
+    return load_as_at(
+        lambda selector: (
+            selector.hidden_projection,
+            selector.predecessor_codebook,
+            selector.successor_codebook,
+        ),
+        module,
+        (
+            load_linear(
+                module.hidden_projection,
+                weights_dict,
+                path / "hidden_projection",
+                implementation=implementation,
+            ),
+            weights_dict[path / "predecessor_codebook"],
+            weights_dict[path / "successor_codebook"],
+        ),
+    )
+
+
+def load_hf_dflash_draft_and_selector(
     hf_model_dir: Path | str,
     *,
     sharding_config: ShardingConfig,
     dtype: DTypeLike | None = None,
     implementation: CompressionImplementation = CompressionImplementation.INFERENCE,
-) -> DFlashDraftModel:
+) -> tuple[DFlashDraftModel, CandidateSelector | None]:
     hf_model_dir = Path(hf_model_dir)
     config = HFDFlashConfig.from_json(hf_model_dir / "config.json")
-    draft_config = config.to_dflash_draft_config()
-    template = draft_config.init(EmptyInitializer(dtype, sharding_config))
+    initializer = EmptyInitializer(dtype, sharding_config)
+    template = config.to_dflash_draft_config().init(initializer)
+    selector_config = config.to_candidate_selector_config()
 
     weight_files = tuple(path.name for path in sorted(hf_model_dir.glob(f"*{WeightFormat.SAFETENSORS.value}")))
     if not weight_files:
@@ -162,9 +192,14 @@ def load_hf_dflash_draft_model(
     )
     with ExitStack() as stack:
         weight_shards = tuple(stack.enter_context(weight_shard) for weight_shard in origin.get_weights())
-        checkpoint = _combine_weight_shards(weight_shards)
-        return load_dflash_draft_model(
-            template,
-            _reshape_muse_glimmer_weights(checkpoint.weights),
+        weights_dict = _reshape_muse_glimmer_weights(_combine_weight_shards(weight_shards).weights)
+        draft_model = load_dflash_draft_model(template, weights_dict, implementation=implementation)
+        if selector_config is None:
+            return draft_model, None
+        selector = load_candidate_selector(
+            selector_config.init(initializer),
+            weights_dict,
+            ParameterPath("candidate_selector"),
             implementation=implementation,
         )
+        return draft_model, selector

@@ -1,3 +1,7 @@
+from .candidate_selector import (
+    CandidateSelector,
+    CandidateSelectorConfig,
+)
 from .dflare import (
     DFlareDraftConfig,
     DFlareDraftModel,
@@ -25,6 +29,8 @@ from .weaver import (
 )
 
 __all__ = [
+    "CandidateSelector",
+    "CandidateSelectorConfig",
     "DFlareDraftConfig",
     "DFlareDraftModel",
     "DFlareLayerContext",

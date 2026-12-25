@@ -11,6 +11,7 @@ from lalamo.modules.linear import LinearConfig
 from lalamo.modules.mlp import DenseMLPConfig
 from lalamo.modules.normalization import NormalizationConfig, UpcastMode
 from lalamo.modules.rope import RoPEConfig, UnscaledRoPEConfig, YARNRoPEConfig
+from lalamo.modules.speculators.candidate_selector import CandidateSelectorConfig
 from lalamo.modules.speculators.dflash import DFlashDraftConfig
 from lalamo.modules.token_mixers.attention import AttentionConfig
 from lalamo.modules.token_mixers.convolutions import SeparableCausalConvConfig
@@ -49,6 +50,10 @@ class HFDFlashInnerConfig:
     target_layer_ids: tuple[int, ...]
     conv_kernel_size: int | None = None
     conv_group_size: int | None = None
+    selector_rank: int | None = None
+    selector_top_k: int | None = None
+    output_multiplier: float | None = None
+    final_logit_softcapping: float | None = None
 
 
 @dataclass(frozen=True)
@@ -296,4 +301,24 @@ class HFDFlashConfig:
             rope_config=rope_config,
             layer_configs=layer_configs,
             output_norm_config=norm_config,
+        )
+
+    def to_candidate_selector_config(self) -> CandidateSelectorConfig | None:
+        (architecture,) = self.architectures
+        if architecture != "DFlash2DraftModel":
+            return None
+        rank = self.dflash_config.selector_rank
+        candidate_pool_size = self.dflash_config.selector_top_k
+        if rank is None or candidate_pool_size is None:
+            raise ValueError("DFlash2DraftModel requires both selector_rank and selector_top_k.")
+        if self.dflash_config.output_multiplier not in (None, 1.0):
+            raise ValueError(f"Unsupported selector output_multiplier: {self.dflash_config.output_multiplier}.")
+        if self.dflash_config.final_logit_softcapping is not None:
+            raise ValueError("Selector logit soft capping is not supported.")
+        return CandidateSelectorConfig(
+            model_dim=self.hidden_size,
+            vocab_size=self.vocab_size,
+            rank=rank,
+            candidate_pool_size=candidate_pool_size,
+            projection_config=LinearConfig(),
         )
