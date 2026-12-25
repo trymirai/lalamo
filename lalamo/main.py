@@ -472,7 +472,10 @@ def speculator_convert(
     weaver: Annotated[
         str | None,
         Option(
-            help="Hugging Face repository ID of a Weaver checkpoint to bundle in place of a DFlash 2 selector.",
+            help=(
+                "Hugging Face repository ID of a Weaver checkpoint to bundle into the same speculator,"
+                " replacing any DFlash 2 selector."
+            ),
             show_default="No weaver",
         ),
     ] = None,

@@ -111,7 +111,7 @@ def _dflash_hf_config(*, dflash2: bool) -> dict[str, object]:
                 "conv_kernel_size": 2,
                 "conv_group_size": 2,
                 "selector_rank": 2,
-                "selector_top_k": 2,
+                "selector_top_k": 4,
             },
         )
     config: dict[str, object] = {
@@ -400,24 +400,22 @@ def test_convert_dflash2_speculator(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     }
     with (tmp_path / "config.json").open("w") as config_file:
         json.dump(config, config_file)
-    selector_weights = {
-        "candidate_selector.hidden_projection.weight": _dflash_tensor((2, DFLASH_MODEL_DIM), 1),
-        "candidate_selector.predecessor_codebook": _dflash_tensor((16, 2), 2),
-        "candidate_selector.successor_codebook": _dflash_tensor((16, 2), 3),
-    }
-    conv_weights = {
-        name: tensor
-        for path in ("layers.0.attention_conv", "layers.0.mlp_conv")
-        for name, tensor in {
-            f"{path}.base_kernel": _dflash_tensor((2, 2, DFLASH_MODEL_DIM), 4),
-            f"{path}.kernel_projection.weight": _dflash_tensor((2 * DFLASH_MODEL_DIM, DFLASH_MODEL_DIM), 5),
-        }.items()
-    }
     draft_weights = _muse_glimmer_dflash_weights()
     draft_weights["fc.weight"] = draft_weights.pop("encoder.fc.weight")[:, :DFLASH_MODEL_DIM]
     draft_weights["hidden_norm.weight"] = draft_weights.pop("encoder.output_norm_enc.weight")
+    weights = draft_weights | {
+        "layers.0.attention_conv.base_kernel": _dflash_tensor((2, 2, DFLASH_MODEL_DIM), 1),
+        "layers.0.attention_conv.kernel_projection.weight": _dflash_tensor(
+            (2 * DFLASH_MODEL_DIM, DFLASH_MODEL_DIM), 2
+        ),
+        "layers.0.mlp_conv.base_kernel": _dflash_tensor((2, 2, DFLASH_MODEL_DIM), 3),
+        "layers.0.mlp_conv.kernel_projection.weight": _dflash_tensor((2 * DFLASH_MODEL_DIM, DFLASH_MODEL_DIM), 4),
+        "candidate_selector.hidden_projection.weight": _dflash_tensor((2, DFLASH_MODEL_DIM), 5),
+        "candidate_selector.predecessor_codebook": _dflash_tensor((16, 2), 6),
+        "candidate_selector.successor_codebook": _dflash_tensor((16, 2), 7),
+    }
     with (tmp_path / "model.safetensors").open("wb") as weights_file:
-        safe_write(weights_file, draft_weights | conv_weights | selector_weights)
+        safe_write(weights_file, weights)
 
     monkeypatch.setattr(commands, "snapshot_download", lambda *_args, **_kwargs: str(tmp_path))
     output_dir = tmp_path / "converted"
@@ -428,13 +426,13 @@ def test_convert_dflash2_speculator(tmp_path: Path, monkeypatch: pytest.MonkeyPa
 
     selector = restored.adapter
     assert isinstance(selector, CandidateSelector)
-    assert (selector.config.rank, selector.config.candidate_pool_size) == (2, 2)
-    for actual, expected in zip(
-        (selector.hidden_projection.weights.decompress(), selector.predecessor_codebook, selector.successor_codebook),
-        selector_weights.values(),
-        strict=True,
-    ):
-        assert np.array_equal(actual, expected)
+    assert (selector.config.rank, selector.config.candidate_pool_size) == (2, 4)
+    assert np.array_equal(
+        selector.hidden_projection.weights.decompress(),
+        weights["candidate_selector.hidden_projection.weight"],
+    )
+    assert np.array_equal(selector.predecessor_codebook, weights["candidate_selector.predecessor_codebook"])
+    assert np.array_equal(selector.successor_codebook, weights["candidate_selector.successor_codebook"])
 
 
 def _classifier_template() -> Classifier:
