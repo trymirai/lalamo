@@ -33,6 +33,12 @@ Note: on some CPU platform you may be getting an error saying `The precision 'F1
 
 After that, you can find the converted model in the `models` folder. For more options see `uv run lalamo convert --help`.
 
+To quantize a converted full-precision model or speculator, run:
+
+```bash
+uv run lalamo quantize MODEL_DIR OUTPUT_DIR --format int4
+```
+
 ## Model Support
 
 To add support for a new model, write the corresponding [ModelSpec](lalamo/model_import/model_specs), as shown in the example below:

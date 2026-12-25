@@ -546,7 +546,7 @@ def quantize(
         Option(
             help=(
                 "Name of a model part to keep at full precision, such as vision_encoder. Can be repeated."
-                " Routers, gates and confidence heads are never quantized."
+                " Routers, gates, patch embeddings and confidence heads are never quantized."
             ),
             show_default="None",
         ),
