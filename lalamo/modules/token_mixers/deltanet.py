@@ -34,17 +34,6 @@ __all__ = [
 ]
 
 
-def _delta_dims(
-    num_heads: int,
-    num_groups: int,
-    head_dim: int,
-    value_head_dim: int,
-) -> tuple[int, int, int]:
-    key_dim = num_groups * head_dim
-    value_dim = num_heads * value_head_dim
-    return key_dim, value_dim, key_dim * 2 + value_dim
-
-
 @dataclass(frozen=True)
 class DeltaNetConfig(TokenMixerConfig):
     in_proj_config: LinearConfig
@@ -58,39 +47,34 @@ class DeltaNetConfig(TokenMixerConfig):
     value_head_dim: int
     kernel_size: int
     output_gate: Activation = field(default_factory=SiLU)
+    updates_per_token: int = 1
+    gate_before_per_head_norm: bool = False
 
     def init(
         self,
         initializer: Initializer,
         model_dim: int,
     ) -> "DeltaNet":
-        key_dim, value_dim, conv_dim = _delta_dims(
-            self.num_heads,
-            self.num_groups,
-            self.head_dim,
-            self.value_head_dim,
-        )
+        key_dim = self.num_groups * self.head_dim
+        value_dim = self.num_heads * self.value_head_dim
+        qkv_dims = (key_dim, key_dim * self.updates_per_token, value_dim * self.updates_per_token)
         in_proj = self.in_proj_config.init(
             initializer,
             input_dim=model_dim,
-            output_dims=(
-                key_dim,
-                key_dim,
-                value_dim,
-                value_dim,
-                self.num_heads,
-                self.num_heads,
-            ),
+            output_dims=(*qkv_dims, value_dim, self.num_heads * self.updates_per_token, self.num_heads),
             has_biases=False,
         )
-        conv = self.conv_config.init(initializer, conv_dim, self.kernel_size)
+        conv = self.conv_config.init(initializer, sum(qkv_dims), self.kernel_size)
         out_proj = self.out_proj_config.init(
             initializer,
             input_dim=value_dim,
             output_dims=(model_dim,),
             has_biases=False,
         )
-        norm = self.norm_config.init(initializer, self.value_head_dim)
+        if self.gate_before_per_head_norm:
+            norm = self.norm_config.init_mixture(initializer, self.num_heads, self.value_head_dim)
+        else:
+            norm = self.norm_config.init(initializer, self.value_head_dim)
         dt_bias = initializer.zeros((self.num_heads,), dtype=jnp.float32)
         a_log = initializer.zeros((self.num_heads,), dtype=jnp.float32)
         return DeltaNet(
@@ -147,7 +131,7 @@ class DeltaNet(TokenMixerBase[DeltaNetConfig, SSMStateLayer, Float[Array, "suffi
 
     @property
     def conv_dim(self) -> int:
-        return self.key_dim * 2 + self.value_dim
+        return self.conv.input_dim
 
     def _chunked_scan(
         self,
@@ -329,11 +313,14 @@ class DeltaNet(TokenMixerBase[DeltaNetConfig, SSMStateLayer, Float[Array, "suffi
         assert conv_output.shape[0] == num_tokens
         decay_input = decay_input.astype(jnp.float32)
 
-        query, key, value = jnp.split(conv_output, [self.key_dim, 2 * self.key_dim], axis=-1)
+        updates = self.config.updates_per_token
+        query, key, value = jnp.split(conv_output, Linear.get_split_points(self.in_proj.output_dims[:3]), axis=-1)
 
         query = query.reshape(num_tokens, self.config.num_groups, self.config.head_dim).astype(jnp.float32)
-        key = key.reshape(num_tokens, self.config.num_groups, self.config.head_dim).astype(jnp.float32)
-        value = value.reshape(num_tokens, self.config.num_heads, self.config.value_head_dim).astype(jnp.float32)
+        layout = "tokens (heads updates channels) -> (tokens updates) heads channels"
+        key = einops.rearrange(key, layout, heads=self.num_groups, updates=updates).astype(jnp.float32)
+        value = einops.rearrange(value, layout, heads=self.num_heads, updates=updates).astype(jnp.float32)
+        beta = einops.rearrange(beta, "tokens (heads updates) -> (tokens updates) heads", updates=updates)
 
         # since we work with exponentials, we (possibly?) uplift dtype to make sure numbers are nice
         decay_factor = -jnp.exp(self.a_log.astype(jnp.float32)) * jax.nn.softplus(
@@ -350,6 +337,9 @@ class DeltaNet(TokenMixerBase[DeltaNetConfig, SSMStateLayer, Float[Array, "suffi
         query = query * jax.lax.rsqrt((query * query).sum(axis=-1, keepdims=True) + eps)
         key = key * jax.lax.rsqrt((key * key).sum(axis=-1, keepdims=True) + eps)
         query = query * scale
+        if updates > 1:
+            query = jnp.zeros_like(key).at[updates - 1 :: updates].set(query)
+            decay_factor = jnp.zeros_like(beta).at[::updates].set(decay_factor)
 
         if length_without_padding is None:
             length_without_padding = num_tokens
@@ -366,18 +356,18 @@ class DeltaNet(TokenMixerBase[DeltaNetConfig, SSMStateLayer, Float[Array, "suffi
                 decay_factor,
                 beta,
                 state.ssm_state,
-                length_without_padding,
+                length_without_padding * updates,
                 forward_pass_config,
             )
-        core_attn_out = core_attn_out.astype(mixed_qkv.dtype)
-
-        def norm_gate(x: Float[Array, " channels"], gate: Float[Array, " channels"]) -> Float[Array, " channels"]:
-            normed = self.norm(x)
-            return normed * self.config.output_gate(gate.astype(jnp.float32)).astype(x.dtype)
-
-        num_tokens, *_ = gate.shape
-        gate = gate.reshape(num_tokens, self.config.num_heads, self.config.value_head_dim)
-        core_attn_out = call_vmapped_twice(norm_gate, core_attn_out, gate)
+        core_attn_out = core_attn_out[updates - 1 :: updates]
+        gate = self.config.output_gate(gate.astype(jnp.float32)).reshape(core_attn_out.shape)
+        if self.config.gate_before_per_head_norm:
+            core_attn_out = call_vmapped_twice(
+                Normalization.__call__, self.norm, core_attn_out * gate, in_axes=((None, 0), (0, 0))
+            ).astype(mixed_qkv.dtype)
+        else:
+            normed = call_vmapped_twice(self.norm, core_attn_out.astype(mixed_qkv.dtype))
+            core_attn_out = normed * gate.astype(normed.dtype)
         core_attn_out = core_attn_out.reshape(num_tokens, -1)
 
         (outputs,) = call_vmapped(

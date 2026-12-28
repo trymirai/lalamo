@@ -18,6 +18,8 @@ from .sparse_attention import (
     SparseAttentionIndexer,
     SparseAttentionIndexerConfig,
     SparseAttentionStateLayer,
+    WeightedSparseAttentionIndexer,
+    WeightedSparseAttentionIndexerConfig,
 )
 
 __all__ = [
@@ -42,4 +44,6 @@ __all__ = [
     "SparseAttentionIndexerConfig",
     "SparseAttentionStateLayer",
     "StackedProjectionConfig",
+    "WeightedSparseAttentionIndexer",
+    "WeightedSparseAttentionIndexerConfig",
 ]

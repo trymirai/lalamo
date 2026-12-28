@@ -92,6 +92,7 @@ def test_sublayer_transform_preserves_suffix(mixer_conv_enabled: bool, mlp_conv_
     if mlp_conv_enabled:
         mlp_conv_config = conv_config
     layer_config = decoder.transformer.layers[0].config
+    assert layer_config.mlp is not None
     config = replace(
         layer_config,
         mixer=replace(layer_config.mixer, conv_config=mixer_conv_config),
@@ -104,6 +105,7 @@ def test_sublayer_transform_preserves_suffix(mixer_conv_enabled: bool, mlp_conv_
         hidden_dim=16,
     )
     assert (layer.mixer.conv is not None) == mixer_conv_enabled
+    assert layer.mlp is not None
     assert (layer.mlp.conv is not None) == mlp_conv_enabled
     inputs = jnp.arange(2 * 4 * 8, dtype=jnp.float32).reshape(2, 4, 8) / 10
     keychain = Keychain.init(0, sharding_config=decoder.sharding_config)

@@ -52,6 +52,11 @@ class PositionalEmbeddings(Exportable, eqx.Module):
             sines=self.sines.astype(dtype),
         )
 
+    @classmethod
+    def identity(cls, num_tokens: int) -> "PositionalEmbeddings":
+        empty = jnp.zeros((num_tokens, 0), dtype=jnp.float32)
+        return cls(cosines=empty, sines=empty)
+
     @property
     def head_dim(self) -> int:
         return self.cosines.shape[-1]

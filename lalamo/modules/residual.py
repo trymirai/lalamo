@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-from einops import rearrange, repeat
+from einops import einsum, rearrange, repeat
 from jaxtyping import Array, Float
 
 from lalamo.initializer import Initializer
@@ -29,6 +29,9 @@ __all__ = [
     "ResidualConfig",
     "ResidualConnectionBase",
     "ResidualHeadBase",
+    "WideResidualConfig",
+    "WideResidualConnection",
+    "WideResidualHead",
     "normalize_streams",
 ]
 
@@ -320,3 +323,96 @@ class GatedResidualHead(ResidualHeadBase[GatedResidualConfig, Float[Array, "batc
     ) -> Float[Array, "batch suffix_tokens channels"]:
         _, mixed_stream = self.reader(stream, matmul_config, keychain=keychain)
         return mixed_stream
+
+
+@dataclass(frozen=True)
+class WideResidualConfig(ResidualConfig):
+    stream_count: int
+    max_forget: float
+
+    def init_head(self, initializer: Initializer, model_dim: int) -> "WideResidualHead":  # noqa: ARG002
+        return WideResidualHead(
+            config=self,
+            sharding_config=initializer.sharding_config,
+            read_logits=initializer.zeros((self.stream_count,), dtype=jnp.float32),
+        )
+
+    def init_connection(
+        self,
+        initializer: Initializer,
+        model_dim: int,
+        connection_config: ConnectionConfig | None,
+    ) -> "WideResidualConnection":
+        if connection_config is not None:
+            raise ValueError(f"Wide residuals take no connection config, got {connection_config}.")
+        return WideResidualConnection(
+            config=self,
+            sharding_config=initializer.sharding_config,
+            connection_config=connection_config,
+            reader=self.init_head(initializer, model_dim),
+            write_logits=initializer.zeros((self.stream_count,), dtype=jnp.float32),
+            retention_logits=initializer.zeros((self.stream_count,), dtype=jnp.float32),
+        )
+
+
+class WideResidualHead(ResidualHeadBase[WideResidualConfig, Float[Array, "batch suffix_tokens streams channels"]]):
+    read_logits: Float[Array, " streams"]
+
+    def expand(
+        self,
+        embeddings: Float[Array, "batch suffix_tokens channels"],
+    ) -> Float[Array, "batch suffix_tokens streams channels"]:
+        return repeat(
+            embeddings,
+            "batch tokens channels -> batch tokens streams channels",
+            streams=self.config.stream_count,
+        )
+
+    def readout(
+        self,
+        stream: Float[Array, "batch suffix_tokens streams channels"],
+        matmul_config: MatmulConfig,  # noqa: ARG002
+        *,
+        keychain: Keychain,  # noqa: ARG002
+    ) -> Float[Array, "batch suffix_tokens channels"]:
+        weights = jax.nn.sigmoid(self.read_logits)
+        mixed = einsum(
+            weights, stream.astype(jnp.float32), "streams, batch tokens streams channels -> batch tokens channels"
+        )
+        return mixed.astype(stream.dtype)
+
+
+class WideResidualConnection(
+    ResidualConnectionBase[
+        WideResidualConfig,
+        None,
+        Float[Array, "batch suffix_tokens streams channels"],
+        Float[Array, "batch suffix_tokens channels"],
+    ],
+):
+    reader: WideResidualHead
+    write_logits: Float[Array, " streams"]
+    retention_logits: Float[Array, " streams"]
+
+    def __call__[AuxT](
+        self,
+        stream: Float[Array, "batch suffix_tokens streams channels"],
+        sublayer: Callable[
+            [Float[Array, "batch suffix_tokens channels"], Keychain],
+            tuple[Float[Array, "batch suffix_tokens channels"], AuxT],
+        ],
+        matmul_config: MatmulConfig,
+        *,
+        keychain: Keychain,
+    ) -> tuple[Float[Array, "batch suffix_tokens streams channels"], AuxT]:
+        inputs = self.reader.readout(stream, matmul_config, keychain=keychain)
+        update, aux = sublayer(inputs, keychain)
+        keep = 1 - self.config.max_forget * jax.nn.sigmoid(-self.retention_logits)
+        gain = 2 * jax.nn.sigmoid(self.write_logits)
+        kept = einsum(
+            keep, stream.astype(jnp.float32), "streams, batch tokens streams channels -> batch tokens streams channels"
+        )
+        written = einsum(
+            gain, update.astype(jnp.float32), "streams, batch tokens channels -> batch tokens streams channels"
+        )
+        return (kept + written).astype(stream.dtype), aux

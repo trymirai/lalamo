@@ -100,7 +100,7 @@ def load_dflash_draft_model(
     )
     layers = tuple(
         load_as_at(
-            lambda layer: (layer.mixer.conv, layer.mlp.conv),
+            lambda layer: (layer.mixer.conv, layer.required_mlp.conv),
             layer,
             (
                 load_dflash_sublayer_transform(
@@ -110,7 +110,7 @@ def load_dflash_draft_model(
                     implementation=implementation,
                 ),
                 load_dflash_sublayer_transform(
-                    layer.mlp.conv,
+                    layer.required_mlp.conv,
                     weights_dict,
                     path / "layers" / layer_index / "mlp_conv",
                     implementation=implementation,

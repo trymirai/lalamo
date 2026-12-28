@@ -1218,13 +1218,15 @@ def load_transformer_layer(
         post_attention_norm = load_rmsnorm(
             module.mixer.post_norm, weights_dict, mixer_path / "post_attention_layernorm"
         )
-        pre_mlp_norm = load_optional_rmsnorm(module.mlp.pre_norm, weights_dict, mlp_path / "pre_feedforward_layernorm")
+        pre_mlp_norm = load_optional_rmsnorm(
+            module.required_mlp.pre_norm, weights_dict, mlp_path / "pre_feedforward_layernorm"
+        )
     else:
         post_attention_norm = None
-        pre_mlp_norm = load_optional_rmsnorm(module.mlp.pre_norm, weights_dict, mlp_path / pre_mlp_norm_key)
+        pre_mlp_norm = load_optional_rmsnorm(module.required_mlp.pre_norm, weights_dict, mlp_path / pre_mlp_norm_key)
 
     mlp = load_mlp(
-        module.mlp.body,
+        module.required_mlp.body,
         weights_dict,
         mlp_path / mlp_key,
         up_proj_key,
@@ -1233,16 +1235,18 @@ def load_transformer_layer(
         implementation=implementation,
     )
 
-    post_mlp_norm = load_optional_rmsnorm(module.mlp.post_norm, weights_dict, mlp_path / "post_feedforward_layernorm")
+    post_mlp_norm = load_optional_rmsnorm(
+        module.required_mlp.post_norm, weights_dict, mlp_path / "post_feedforward_layernorm"
+    )
 
     return load_as_at(
         lambda m: (
             m.mixer.pre_norm,
             m.mixer.body,
             m.mixer.post_norm,
-            m.mlp.pre_norm,
-            m.mlp.body,
-            m.mlp.post_norm,
+            m.required_mlp.pre_norm,
+            m.required_mlp.body,
+            m.required_mlp.post_norm,
         ),
         module,
         (
@@ -1517,7 +1521,7 @@ def load_layer_stream_parts(
     implementation: CompressionImplementation = CompressionImplementation.INFERENCE,
 ) -> TransformerLayer:
     return load_as_at(
-        lambda m: (m.prologue, m.mixer.connection, m.mlp.connection, m.epilogue),
+        lambda m: (m.prologue, m.mixer.connection, m.required_mlp.connection, m.epilogue),
         module,
         (
             tuple(
@@ -1531,7 +1535,7 @@ def load_layer_stream_parts(
                 implementation=implementation,
             ),
             load_residual_connection(
-                module.mlp.connection,
+                module.required_mlp.connection,
                 weights_dict,
                 mlp_path / layout.mlp_connection_key,
                 implementation=implementation,
@@ -1692,21 +1696,25 @@ def load_huggingface_classifier(
         attention = load_attention_local(module.mixer.body, weights_dict, path / "attn")
         if module.mixer.post_norm is not None:
             post_attention_norm = load_rmsnorm(module.mixer.post_norm, weights_dict, path / "post_attention_layernorm")
-            pre_mlp_norm = load_optional_rmsnorm(module.mlp.pre_norm, weights_dict, path / "pre_feedforward_layernorm")
+            pre_mlp_norm = load_optional_rmsnorm(
+                module.required_mlp.pre_norm, weights_dict, path / "pre_feedforward_layernorm"
+            )
         else:
             post_attention_norm = None
-            pre_mlp_norm = load_optional_rmsnorm(module.mlp.pre_norm, weights_dict, path / "mlp_norm")
+            pre_mlp_norm = load_optional_rmsnorm(module.required_mlp.pre_norm, weights_dict, path / "mlp_norm")
 
-        mlp = load_mlp_local(module.mlp.body, weights_dict, path / "mlp")
-        post_mlp_norm = load_optional_rmsnorm(module.mlp.post_norm, weights_dict, path / "post_feedforward_layernorm")
+        mlp = load_mlp_local(module.required_mlp.body, weights_dict, path / "mlp")
+        post_mlp_norm = load_optional_rmsnorm(
+            module.required_mlp.post_norm, weights_dict, path / "post_feedforward_layernorm"
+        )
         return load_as_at(
             lambda m: (
                 m.mixer.pre_norm,
                 m.mixer.body,
                 m.mixer.post_norm,
-                m.mlp.pre_norm,
-                m.mlp.body,
-                m.mlp.post_norm,
+                m.required_mlp.pre_norm,
+                m.required_mlp.body,
+                m.required_mlp.post_norm,
             ),
             module,
             (

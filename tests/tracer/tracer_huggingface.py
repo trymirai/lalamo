@@ -606,6 +606,7 @@ class ModernBertTracer(
             f"Layer {layer_index} Attention",
         )
 
+        assert activation_trace.mlp is not None
         self.match_rmsnorm(
             activation_trace.mlp.inputs,
             activation_trace.mlp.pre_norm,

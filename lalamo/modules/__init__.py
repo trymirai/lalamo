@@ -1,6 +1,6 @@
 from lalamo.module import ForwardPassMode, Keychain, KeychainBroadcastMode, LalamoConfig, LalamoModule
 
-from .activations import GELU, Activation, Identity, Sigmoid, SiLU
+from .activations import GELU, Activation, Identity, Sigmoid, SiLU, SquaredReLU
 from .attention_residual import (
     AttnResQKVReadConfig,
     AttnResReadConfig,
@@ -43,6 +43,8 @@ from .linear import Linear, LinearConfig
 from .mlp import (
     DenseMLP,
     DenseMLPConfig,
+    LatentProjection,
+    LatentProjectionConfig,
     MixtureOfExperts,
     MixtureOfExpertsConfig,
     MLPBase,
@@ -76,6 +78,9 @@ from .residual import (
     ResidualConfig,
     ResidualConnectionBase,
     ResidualHeadBase,
+    WideResidualConfig,
+    WideResidualConnection,
+    WideResidualHead,
 )
 from .rope import (
     LinearScalingRoPEConfig,
@@ -141,6 +146,8 @@ from .token_mixers import (
     SparseAttentionIndexerConfig,
     SparseAttentionStateLayer,
     StackedProjectionConfig,
+    WeightedSparseAttentionIndexer,
+    WeightedSparseAttentionIndexerConfig,
 )
 from .token_mixers.indexer_cache import DynamicIndexerCacheLayer, IndexerCacheLayer, StaticIndexerCacheLayer
 from .token_mixers.kv_cache import (
@@ -154,6 +161,8 @@ from .token_mixers.kv_cache import (
 from .transformer import Transformer, TransformerConfig, TransformerForwardPassConfig, TransformerResult
 from .transformer_layer import (
     OutputConvConfig,
+    PreMixerMLP,
+    PreMixerMLPConfig,
     Sublayer,
     SublayerActivationTrace,
     SublayerConfig,
@@ -223,6 +232,8 @@ __all__ = [
     "L2ClipConfig",
     "LalamoConfig",
     "LalamoModule",
+    "LatentProjection",
+    "LatentProjectionConfig",
     "Linear",
     "LinearConfig",
     "LinearScalingRoPEConfig",
@@ -252,6 +263,8 @@ __all__ = [
     "PerLayerEmbeddingInjectionConfig",
     "PositionalEmbeddingSelector",
     "PositionalEmbeddings",
+    "PreMixerMLP",
+    "PreMixerMLPConfig",
     "ProjectionLayout",
     "QKVInputs",
     "QKVReadMode",
@@ -280,6 +293,7 @@ __all__ = [
     "SparseAttentionStateLayer",
     "Speculator",
     "SpeculatorConfig",
+    "SquaredReLU",
     "StackedProjectionConfig",
     "State",
     "StateLayerBase",
@@ -315,6 +329,11 @@ __all__ = [
     "WeaverBlock",
     "WeaverConfig",
     "WeaverPrefix",
+    "WeightedSparseAttentionIndexer",
+    "WeightedSparseAttentionIndexerConfig",
+    "WideResidualConfig",
+    "WideResidualConnection",
+    "WideResidualHead",
     "YARNRoPEConfig",
     "build_tree_attention_mask",
     "tree_ancestor_mask",

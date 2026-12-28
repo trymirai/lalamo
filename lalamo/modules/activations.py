@@ -16,6 +16,7 @@ __all__ = [
     "Identity",
     "SiLU",
     "Sigmoid",
+    "SquaredReLU",
 ]
 
 
@@ -35,6 +36,12 @@ class SiLU(Activation):
             return x * jax.nn.sigmoid(self.alpha * x)
         upcast_x = x.astype(jnp.float32)
         return (apply_soft_capping(upcast_x, self.soft_cap) * jax.nn.sigmoid(self.alpha * upcast_x)).astype(x.dtype)
+
+
+@dataclass(frozen=True)
+class SquaredReLU(Activation):
+    def __call__(self, x: Float[Array, "..."]) -> Float[Array, "..."]:
+        return jnp.square(jax.nn.relu(x))
 
 
 @dataclass(frozen=True)

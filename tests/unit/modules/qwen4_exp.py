@@ -244,7 +244,7 @@ def load_decoder_layer(
         ),
     )
     return load_as_at(
-        lambda m: (m.prologue, m.mixer.connection, m.mixer.body, m.mlp.connection, m.mlp.body),
+        lambda m: (m.prologue, m.mixer.connection, m.mixer.body, m.required_mlp.connection, m.required_mlp.body),
         layer_config.init(initializer, residual_config, HIDDEN_SIZE, EXPERT_HIDDEN_DIM),
         (
             prologue,

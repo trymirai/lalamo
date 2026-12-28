@@ -289,14 +289,14 @@ def load_transformer_block(
             scaling_to_fuse=layer_scale_weights,
         )
 
-        pre_mlp_norm = load_optional_rmsnorm(module.mlp.pre_norm, weights_dict, path / "ffn_norm")
+        pre_mlp_norm = load_optional_rmsnorm(module.required_mlp.pre_norm, weights_dict, path / "ffn_norm")
 
         layer_scale_path = path / "ffn_layer_scale" / "gamma"
         layer_scale_weights = weights_dict.get(layer_scale_path, None)
         post_mlp_norm = None
 
         mlp = load_mlp(
-            module=module.mlp.body,
+            module=module.required_mlp.body,
             weights_dict=weights_dict,
             path=path / "feed_forward",
             up_proj_key="w3",
@@ -310,9 +310,9 @@ def load_transformer_block(
                 m.mixer.pre_norm,
                 m.mixer.body,
                 m.mixer.post_norm,
-                m.mlp.pre_norm,
-                m.mlp.body,
-                m.mlp.post_norm,
+                m.required_mlp.pre_norm,
+                m.required_mlp.body,
+                m.required_mlp.post_norm,
             ),
             module,
             (

@@ -30,11 +30,14 @@ from lalamo.weight_matrix import FullPrecisionMatrix, GradientEstimator, MatmulC
 
 from .activations import Activation
 from .linear import Linear, LinearConfig
+from .normalization import Normalization, NormalizationConfig
 from .utils import apply_soft_capping, call_vmapped, call_vmapped_twice
 
 __all__ = [
     "DenseMLP",
     "DenseMLPConfig",
+    "LatentProjection",
+    "LatentProjectionConfig",
     "MLPBase",
     "MLPConfig",
     "MLPForwardPassConfig",
@@ -144,6 +147,11 @@ class DenseMLPConfig(MLPConfig):
     gate_clipping: tuple[float | None, float | None] | None
     up_clipping: tuple[float | None, float | None] | None
     up_soft_cap: float | None = None
+    has_gate: bool = True
+
+    def __post_init__(self) -> None:
+        if not self.has_gate and self.gate_clipping is not None:
+            raise ValueError("Gate clipping requires a gated MLP.")
 
     def init(self, initializer: Initializer, model_dim: int, hidden_dim: int) -> "DenseMLP":
         return DenseMLP(
@@ -152,7 +160,7 @@ class DenseMLPConfig(MLPConfig):
             up_projection=self.linear_config.init(
                 initializer,
                 model_dim,
-                (hidden_dim, hidden_dim),
+                (hidden_dim, hidden_dim) if self.has_gate else (hidden_dim,),
                 has_biases=self.has_up_biases,
             ),
             down_projection=self.linear_config.init(
@@ -179,7 +187,7 @@ class DenseMLPConfig(MLPConfig):
                 initializer,
                 mixture_size,
                 model_dim,
-                (hidden_dim, hidden_dim),
+                (hidden_dim, hidden_dim) if self.has_gate else (hidden_dim,),
                 has_biases=self.has_up_biases,
                 is_sharded=is_sharded,
             ),
@@ -288,14 +296,16 @@ class DenseMLP(MLPBase[DenseMLPConfig]):
     def _hidden_activations(
         self,
         up_proj: Float[Array, "*tokens hidden_channels"],
-        gate: Float[Array, "*tokens hidden_channels"],
+        gate: Float[Array, "*tokens hidden_channels"] | None = None,
     ) -> Float[Array, "*tokens hidden_channels"]:
-        if self.config.gate_clipping is not None:
-            gate = jnp.clip(gate, *self.config.gate_clipping)
         if self.config.up_clipping is not None:
             up_proj = jnp.clip(up_proj, *self.config.up_clipping)
         if self.config.up_soft_cap is not None:
             up_proj = apply_soft_capping(up_proj, self.config.up_soft_cap)
+        if gate is None:
+            return self.config.activation(up_proj)
+        if self.config.gate_clipping is not None:
+            gate = jnp.clip(gate, *self.config.gate_clipping)
         return up_proj * self.config.activation(gate)
 
     @eqx.filter_jit
@@ -312,13 +322,13 @@ class DenseMLP(MLPBase[DenseMLPConfig]):
                 " They are intended to be used with methods eqx.filter_vmap or lax.scan instead.",
             )
         up_keychain, down_keychain = keychain.split()
-        up_proj, gate = self.up_projection(
+        projections = self.up_projection(
             inputs,
             keychain=up_keychain,
             forward_pass_config=forward_pass_config.matmul_config,
         )
         (result,) = self.down_projection(
-            self._hidden_activations(up_proj, gate),
+            self._hidden_activations(*projections),
             keychain=down_keychain,
             forward_pass_config=forward_pass_config.matmul_config,
         )
@@ -334,14 +344,14 @@ class DenseMLP(MLPBase[DenseMLPConfig]):
         if self.mixture_size is None:
             raise ValueError("DenseMLP.call_ragged_mixture() requires a mixture DenseMLP.")
 
-        up_proj, gate = self.up_projection.call_ragged(
+        projections = self.up_projection.call_ragged(
             inputs,
             expert_indices,
             group_sizes,
             forward_pass_config=forward_pass_config.matmul_config,
         )
         (result,) = self.down_projection.call_ragged(
-            self._hidden_activations(up_proj, gate),
+            self._hidden_activations(*projections),
             expert_indices,
             group_sizes,
             forward_pass_config=forward_pass_config.matmul_config,
@@ -443,6 +453,40 @@ class SigmoidRouting(RoutingFunction):
 
 
 @dataclass(frozen=True)
+class LatentProjectionConfig(LalamoConfig):
+    latent_dim: int
+    linear_config: LinearConfig
+    norm_config: NormalizationConfig
+
+    def init(self, initializer: Initializer, model_dim: int) -> "LatentProjection":
+        return LatentProjection(
+            config=self,
+            sharding_config=initializer.sharding_config,
+            down_projection=self.linear_config.init(initializer, model_dim, (self.latent_dim,), has_biases=False),
+            norm=self.norm_config.init(initializer, self.latent_dim),
+            up_projection=self.linear_config.init(initializer, self.latent_dim, (model_dim,), has_biases=False),
+        )
+
+
+class LatentProjection(LalamoModule[LatentProjectionConfig]):
+    down_projection: Linear
+    norm: Normalization
+    up_projection: Linear
+
+    def down(
+        self, inputs: Float[Array, " channels"], forward_pass_config: MatmulConfig, *, keychain: Keychain
+    ) -> Float[Array, " latent"]:
+        (latent,) = self.down_projection(inputs, forward_pass_config=forward_pass_config, keychain=keychain)
+        return latent
+
+    def up(
+        self, latent: Float[Array, " latent"], forward_pass_config: MatmulConfig, *, keychain: Keychain
+    ) -> Float[Array, " channels"]:
+        (outputs,) = self.up_projection(self.norm(latent), forward_pass_config=forward_pass_config, keychain=keychain)
+        return outputs
+
+
+@dataclass(frozen=True)
 class MixtureOfExpertsConfig(MLPConfig):
     expert_config: DenseMLPConfig
     router_config: LinearConfig
@@ -455,6 +499,7 @@ class MixtureOfExpertsConfig(MLPConfig):
     num_shared_experts: int
     expert_hidden_dim: int
     gate_config: LinearConfig | None = None
+    latent_projection_config: LatentProjectionConfig | None = None
 
     @property
     def mixture_size(self) -> int:
@@ -468,10 +513,11 @@ class MixtureOfExpertsConfig(MLPConfig):
             has_biases=self.router_has_biases,
             is_sharded=False,
         )
+        latent = self.latent_projection_config
         routed_experts = self.expert_config.init_mixture(
             initializer,
             self.num_routed_experts,
-            model_dim,
+            latent.latent_dim if latent is not None else model_dim,
             self.expert_hidden_dim,
         )
         if self.num_shared_experts > 0:
@@ -504,6 +550,7 @@ class MixtureOfExpertsConfig(MLPConfig):
             shared_experts=shared_experts,
             gate=gate,
             expert_bias=self.routing_function.init_biases(initializer, self.num_routed_experts),
+            latent_projection=latent.init(initializer, model_dim) if latent is not None else None,
         )
 
 
@@ -513,10 +560,11 @@ class MixtureOfExperts(MLPBase[MixtureOfExpertsConfig]):
     shared_experts: DenseMLP | None
     gate: Linear | None
     expert_bias: Float[Array, " experts"] | None = None
+    latent_projection: LatentProjection | None = None
 
     @property
     def model_dim(self) -> int:
-        return self.routed_experts.model_dim
+        return self.router.input_dim
 
     @property
     def hidden_dim(self) -> int:
@@ -587,8 +635,14 @@ class MixtureOfExperts(MLPBase[MixtureOfExpertsConfig]):
         *,
         keychain: Keychain,
     ) -> Float[Array, " channels"]:
-        routing_keychain, expert_keychain, shared_weight_keychain, shared_expert_keychain = keychain.split(4)
+        routing_keychain, expert_keychain, shared_weight_keychain, shared_expert_keychain, down_key, up_key = (
+            keychain.split(6)
+        )
+        latent = self.latent_projection
         routing = self._route(token_input, forward_pass_config, keychain=routing_keychain)
+        expert_input = token_input
+        if latent is not None:
+            expert_input = latent.down(token_input, forward_pass_config.matmul_config, keychain=down_key)
         active_experts = jax.tree_util.tree_map(
             lambda leaf: _take_moe_expert_leaf(leaf, routing.active_expert_indices, self.sharding_config),
             self.routed_experts,
@@ -596,13 +650,15 @@ class MixtureOfExperts(MLPBase[MixtureOfExpertsConfig]):
         expert_outputs = call_vmapped(
             DenseMLP.call_unbatched,
             active_experts,
-            token_input,
+            expert_input,
             forward_pass_config=forward_pass_config,
             keychain=expert_keychain,
             in_axes=(0, None),
         )
         weighted_outputs = expert_outputs.astype(jnp.float32) * routing.active_expert_weights[:, None]
         result = weighted_outputs.sum(axis=0)
+        if latent is not None:
+            result = latent.up(result.astype(token_input.dtype), forward_pass_config.matmul_config, keychain=up_key)
         if self.shared_experts is not None:
             shared_weight = self._shared_expert_weight(
                 token_input,
@@ -875,7 +931,10 @@ class MixtureOfExperts(MLPBase[MixtureOfExpertsConfig]):
                 sharding_config=token_keychain.sharding_config,
             )
 
-        routing_keychain, expert_keychain, shared_weight_keychain, shared_expert_keychain = keychain.split(4)
+        routing_keychain, expert_keychain, shared_weight_keychain, shared_expert_keychain, down_key, up_key = (
+            keychain.split(6)
+        )
+        latent = self.latent_projection
         routing_map = call_vmapped(
             self._route,
             flattened_inputs,
@@ -883,6 +942,16 @@ class MixtureOfExperts(MLPBase[MixtureOfExpertsConfig]):
             keychain=flatten_token_keychain(routing_keychain),
             added_sharding_axis=self.sharding_config.resolve_axis(LogicalAxis.BATCH),
         )
+
+        expert_inputs = flattened_inputs
+        if latent is not None:
+            expert_inputs = call_vmapped(
+                latent.down,
+                flattened_inputs,
+                forward_pass_config=forward_pass_config.matmul_config,
+                keychain=flatten_token_keychain(down_key),
+                added_sharding_axis=self.sharding_config.resolve_axis(LogicalAxis.BATCH),
+            )
 
         up_weights = self.routed_experts.up_projection.weights
         down_weights = self.routed_experts.down_projection.weights
@@ -894,20 +963,28 @@ class MixtureOfExperts(MLPBase[MixtureOfExpertsConfig]):
         )
         if use_ragged:
             expert_result = self._call_ragged_routed_experts(
-                flattened_inputs,
+                expert_inputs,
                 flattened_padding_mask,
                 routing_map,
                 forward_pass_config,
             )
         else:
             expert_result = self._call_chunked_routed_experts(
-                flattened_inputs,
+                expert_inputs,
                 flattened_padding_mask,
                 routing_map,
                 forward_pass_config,
                 keychain=expert_keychain,
             )
 
+        if latent is not None:
+            expert_result = call_vmapped(
+                latent.up,
+                expert_result.astype(inputs.dtype),
+                forward_pass_config=forward_pass_config.matmul_config,
+                keychain=flatten_token_keychain(up_key),
+                added_sharding_axis=self.sharding_config.resolve_axis(LogicalAxis.BATCH),
+            )
         if self.shared_experts is not None:
             shared_weights = call_vmapped(
                 self._shared_expert_weight,
