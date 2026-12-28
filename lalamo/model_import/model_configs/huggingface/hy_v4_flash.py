@@ -27,7 +27,6 @@ from lalamo.modules.normalization import NormalizationConfig, UpcastMode
 from lalamo.modules.rope import UnscaledRoPEConfig
 from lalamo.modules.token_mixer import TokenMixerConfig
 from lalamo.modules.token_mixers.attention import LatentAttentionConfig
-from lalamo.modules.token_mixers.latent_attention import LatentAttentionProjectionConfig
 from lalamo.modules.token_mixers.sparse_attention import GatedIndexerConfig, SparseAttentionConfig
 from lalamo.modules.transformer import TransformerConfig
 from lalamo.modules.transformer_layer import SublayerConfig, TransformerLayerConfig
@@ -42,13 +41,10 @@ __all__ = ["HFHyV4FlashConfig", "HFHyV4FlashTextConfig"]
 class HyRopeParameters:
     rope_type: Literal["default"]
     rope_theta: float
-    mrope_section: tuple[int, int, int]
-    mrope_interleaved: Literal[True]
 
 
 @dataclass(frozen=True)
 class HFHyV4FlashTextConfig:
-    model_type: Literal["hy_v4_flash"]
     hidden_size: int
     num_hidden_layers: int
     vocab_size: int
@@ -83,10 +79,6 @@ class HFHyV4FlashTextConfig:
     qk_norm: Literal[True]
     full_nope: Literal[False]
     dsa_skip_attn_post_norm: Literal[False]
-    gate_lora_rank: None
-    o_lora_rank: None
-    gate_groups: Literal[1]
-    o_groups: Literal[1]
 
     use_compressed_indexer: Literal[True]
     compressed_indexer_key_pooling: Literal["gated"]
@@ -127,18 +119,12 @@ class HFHyV4FlashTextConfig:
         assert self.qk_nope_head_dim == self.swa_qk_nope_head_dim
         assert self.qk_rope_head_dim == self.swa_qk_rope_head_dim
         assert self.v_head_dim == self.swa_v_head_dim == self.qk_nope_head_dim + self.qk_rope_head_dim
-        assert all(2 * sum(rope.mrope_section) == self.qk_rope_head_dim for rope in self.rope_parameters.values())
         assert self.compressed_indexer_head_dim >= self.qk_rope_head_dim
         assert self.compressed_indexer_compress_ratio > 0
         assert set(self.engram_layer_ids) == self.engram_layer_head_vocab_sizes.keys()
         assert all(1 <= layer_id <= self.num_hidden_layers for layer_id in self.engram_layer_ids)
         assert self.engram_n_head_per_ngram > 0
         assert self.engram_n_embed_per_ngram % self.engram_n_head_per_ngram == 0
-        assert all(
-            len(sizes) == self.engram_n_head_per_ngram
-            for orders in self.engram_layer_head_vocab_sizes.values()
-            for sizes in orders
-        )
 
     def to_decoder_config(self) -> DecoderConfig:
         linear = LinearConfig()
@@ -199,12 +185,10 @@ class HFHyV4FlashTextConfig:
                 has_qkvg_biases=self.attention_bias,
                 has_out_biases=self.attention_bias,
                 has_gate=self.gated_mla,
-                latent_projection_config=LatentAttentionProjectionConfig(
-                    query_rank=self.q_lora_rank,
-                    key_value_rank=self.kv_lora_rank,
-                    rope_dim=self.qk_rope_head_dim,
-                    norm_config=norm,
-                ),
+                query_rank=self.q_lora_rank,
+                key_value_rank=self.kv_lora_rank,
+                rope_dim=self.qk_rope_head_dim,
+                latent_norm_config=norm,
             )
             mixer: TokenMixerConfig = attention
             if not is_sliding:
@@ -213,13 +197,15 @@ class HFHyV4FlashTextConfig:
             layer_id = index + 1
             prologue = ()
             if layer_id in self.engram_layer_ids:
+                orders = self.engram_layer_head_vocab_sizes[layer_id]
+                assert all(len(sizes) == self.engram_n_head_per_ngram for sizes in orders)
                 prologue = (
                     EngramConfig(
                         token_vocab_size=self.vocab_size,
                         pad_token_id=self.engram_pad_id,
                         ngram_size=self.engram_max_ngram_size,
                         heads_per_ngram=self.engram_n_head_per_ngram,
-                        head_vocab_sizes=tuple(chain.from_iterable(self.engram_layer_head_vocab_sizes[layer_id])),
+                        head_vocab_sizes=tuple(chain.from_iterable(orders)),
                         head_dim=self.engram_n_embed_per_ngram // self.engram_n_head_per_ngram,
                         linear_config=linear,
                         norm_config=replace(norm, epsilon=float(np.finfo(np.float32).eps)),
@@ -273,8 +259,7 @@ class HFHyV4FlashConfig(HuggingFaceLMConfig):
         *,
         implementation: CompressionImplementation = CompressionImplementation.INFERENCE,
     ) -> Model:
-        if not isinstance(model, LanguageModel):
-            raise TypeError("Expected a language model.")
+        assert isinstance(model, LanguageModel)
         decoder = load_hy_v4_flash_decoder(
             model.decoder, weights_dict, self.text_config.engram_seed, implementation=implementation
         )

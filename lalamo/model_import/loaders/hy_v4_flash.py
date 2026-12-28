@@ -6,6 +6,7 @@ import jax.numpy as jnp
 import numpy as np
 from jaxtyping import Array
 
+from lalamo.module import LalamoModule
 from lalamo.modules.decoder import Decoder
 from lalamo.modules.embedding import UntiedEmbedding
 from lalamo.modules.engram import Engram
@@ -13,9 +14,9 @@ from lalamo.modules.hyper_connection import HyperConnection, HyperHead, StreamGa
 from lalamo.modules.mlp import MixtureOfExperts
 from lalamo.modules.token_mixers.attention import Attention
 from lalamo.modules.token_mixers.sparse_attention import GatedIndexer, SparseAttention
-from lalamo.modules.transformer_layer import TransformerLayer
+from lalamo.modules.transformer_layer import Sublayer, TransformerLayer
 from lalamo.utils.parameter_path import ParameterPath
-from lalamo.utils.surgery import load_as_at
+from lalamo.utils.surgery import load_as, load_as_at
 from lalamo.weight_matrix import CompressionImplementation
 
 from .huggingface import (
@@ -68,59 +69,74 @@ def load_engram(
     def scales(name: str, count: int) -> Array:
         return jnp.stack([weights[path / name / i / "weight"] for i in range(count)])
 
-    return load_as_at(
-        lambda m: (
-            m.products,
-            m.ngram_embedding,
-            m.lookup_norm.scales,
-            m.key_value_projection,
-            m.key_norm.scales,
-            m.query_norm.scales,
-            m.value_norm.scales,
-            m.stream_scales,
-        ),
+    return replace(
         module,
-        (
-            jnp.asarray(product_limbs),
-            load_input_embedding_matrix(
-                module.ngram_embedding, weights, path / "multi_head_embedding.embedding", implementation=implementation
-            ),
-            scales("lookup_per_head_norms", len(config.head_vocab_sizes)),
-            load_linear(
-                module.key_value_projection,
-                weights,
-                path,
-                [*(f"key_projs.{i}" for i in range(stream_count)), "value_proj"],
-                implementation=implementation,
-            ),
-            scales("norm_key", stream_count),
-            scales("norm_query", stream_count),
-            weights[path / "unified_pre_gamma"],
-            jnp.stack([weights[path / "unified_per_hc_scales" / i] for i in range(stream_count)]),
+        products=jnp.asarray(product_limbs),
+        ngram_embedding=load_input_embedding_matrix(
+            module.ngram_embedding, weights, path / "multi_head_embedding.embedding", implementation=implementation
         ),
+        lookup_norm=replace(module.lookup_norm, scales=scales("lookup_per_head_norms", len(config.head_vocab_sizes))),
+        key_value_projection=load_linear(
+            module.key_value_projection,
+            weights,
+            path,
+            [*(f"key_projs.{i}" for i in range(stream_count)), "value_proj"],
+            implementation=implementation,
+        ),
+        key_norm=replace(module.key_norm, scales=scales("norm_key", stream_count)),
+        query_norm=replace(module.query_norm, scales=scales("norm_query", stream_count)),
+        value_norm=replace(module.value_norm, scales=weights[path / "unified_pre_gamma"]),
+        stream_scales=jnp.stack([weights[path / "unified_per_hc_scales" / i] for i in range(stream_count)]),
     )
 
 
-def load_latent_attention(
-    module: Attention, weights: Mapping[str, Array], path: ParameterPath, *, implementation: CompressionImplementation
-) -> Attention:
-    latent = module.latent_projection
+def load_hy_attention(
+    mixer: Attention | SparseAttention,
+    weights: Mapping[str, Array],
+    path: ParameterPath,
+    *,
+    implementation: CompressionImplementation,
+) -> Attention | SparseAttention:
+    attention = mixer.attention if isinstance(mixer, SparseAttention) else mixer
+    latent = attention.latent_projection
     assert latent is not None
     linear = partial(load_linear, implementation=implementation)
-    return load_as_at(
-        lambda m: (m.qkvg_projection, m.latent_projection, m.sinks, m.out_projection),
-        module,
-        (
-            linear(module.qkvg_projection, weights, path, ["q_a_proj", "kv_a_proj_with_mqa", "linear_gate"]),
-            replace(
-                latent,
-                query_norm=load_rmsnorm(latent.query_norm, weights, path / "q_a_layernorm"),
-                key_value_norm=load_rmsnorm(latent.key_value_norm, weights, path / "kv_a_layernorm"),
-                query=linear(latent.query, weights, path / "q_b_proj"),
-                key_value=linear(latent.key_value, weights, path / "kv_b_proj"),
+    attention = replace(
+        attention,
+        qkvg_projection=linear(
+            attention.qkvg_projection, weights, path, ["q_a_proj", "kv_a_proj_with_mqa", "linear_gate"]
+        ),
+        latent_projection=replace(
+            latent,
+            query_norm=load_rmsnorm(latent.query_norm, weights, path / "q_a_layernorm"),
+            key_value_norm=load_rmsnorm(latent.key_value_norm, weights, path / "kv_a_layernorm"),
+            query=linear(latent.query, weights, path / "q_b_proj"),
+            key_value=linear(latent.key_value, weights, path / "kv_b_proj"),
+        ),
+        sinks=weights[path / "learnable_sink_param"],
+        out_projection=linear(attention.out_projection, weights, path / "o_proj"),
+    )
+    if isinstance(mixer, Attention):
+        return attention
+
+    indexer = mixer.indexer
+    assert isinstance(indexer, GatedIndexer)
+    indexer_path = path / "compressed_indexer"
+    return replace(
+        mixer,
+        attention=attention,
+        indexer=replace(
+            indexer,
+            query=linear(indexer.query, weights, indexer_path / "query_projection"),
+            token_key_and_weight=linear(
+                indexer.token_key_and_weight, weights, indexer_path, ["token_key_projection", "head_weight_projection"]
             ),
-            weights[path / "learnable_sink_param"],
-            linear(module.out_projection, weights, path / "o_proj"),
+            token_key_norm=load_rmsnorm(indexer.token_key_norm, weights, indexer_path / "token_key_norm"),
+            value_gate=linear(
+                indexer.value_gate, weights, indexer_path, ["key_value_projection", "key_gate_projection"]
+            ),
+            position_bias=weights[indexer_path / "intra_group_ape"],
+            key_norm=load_rmsnorm(indexer.key_norm, weights, indexer_path / "key_norm"),
         ),
     )
 
@@ -134,46 +150,19 @@ def load_hy_layer(
     implementation: CompressionImplementation,
 ) -> TransformerLayer:
     path = ParameterPath("model.layers") / index
-    attention_path = path / "self_attn"
-    mlp_path = path / "mlp"
-    mixer = layer.mixer.body
-    if isinstance(mixer, SparseAttention):
-        indexer = mixer.indexer
-        assert isinstance(indexer, GatedIndexer)
-        indexer_path = attention_path / "compressed_indexer"
-        linear = partial(load_linear, implementation=implementation)
-        attention = load_as_at(
-            lambda m: (m.attention, m.indexer),
-            mixer,
-            (
-                load_latent_attention(mixer.attention, weights, attention_path, implementation=implementation),
-                replace(
-                    indexer,
-                    query=linear(indexer.query, weights, indexer_path / "query_projection"),
-                    token_key_and_weight=linear(
-                        indexer.token_key_and_weight,
-                        weights,
-                        indexer_path,
-                        ["token_key_projection", "head_weight_projection"],
-                    ),
-                    token_key_norm=load_rmsnorm(indexer.token_key_norm, weights, indexer_path / "token_key_norm"),
-                    value_gate=linear(
-                        indexer.value_gate, weights, indexer_path, ["key_value_projection", "key_gate_projection"]
-                    ),
-                    position_bias=weights[indexer_path / "intra_group_ape"],
-                    key_norm=load_rmsnorm(indexer.key_norm, weights, indexer_path / "key_norm"),
-                ),
-            ),
-        )
-    else:
-        assert isinstance(mixer, Attention)
-        attention = load_latent_attention(mixer, weights, attention_path, implementation=implementation)
 
-    mlp_layer = layer.required_mlp
-    mlp = load_mlp(
-        mlp_layer.body, weights, mlp_path, "up_proj", "gate_proj", "down_proj", implementation=implementation
-    )
-    post_norm = "combine_output_norm" if isinstance(mlp, MixtureOfExperts) else "post_fc2_norm"
+    def load_sublayer(sublayer: Sublayer, body: LalamoModule, name: str, pre_norm: str, post_norm: str) -> Sublayer:
+        connection = sublayer.connection
+        assert isinstance(connection, HyperConnection)
+        gates = load_stream_gates(connection.gates, weights, path / f"hc_{name}_layer.hc_pre.hc")
+        return replace(
+            sublayer,
+            connection=replace(connection, gates=gates),
+            pre_norm=load_optional_rmsnorm(sublayer.pre_norm, weights, path / pre_norm),
+            body=body,
+            post_norm=load_optional_rmsnorm(sublayer.post_norm, weights, path / post_norm),
+        )
+
     prologue = layer.prologue
     if prologue:
         (engram,) = prologue
@@ -181,29 +170,23 @@ def load_hy_layer(
         prologue = (
             load_engram(engram, weights, path / "engram_layer", index + 1, engram_seed, implementation=implementation),
         )
-    mixer_connection = layer.mixer.connection
-    mlp_connection = mlp_layer.connection
-    assert isinstance(mixer_connection, HyperConnection) and isinstance(mlp_connection, HyperConnection)
-    mixer_layer = replace(
-        layer.mixer,
-        connection=replace(
-            mixer_connection,
-            gates=load_stream_gates(mixer_connection.gates, weights, path / "hc_attn_layer.hc_pre.hc"),
-        ),
-        pre_norm=load_optional_rmsnorm(layer.mixer.pre_norm, weights, path / "input_layernorm"),
-        body=attention,
-        post_norm=load_optional_rmsnorm(layer.mixer.post_norm, weights, attention_path / "post_proj_norm"),
+    mixer = layer.mixer.body
+    assert isinstance(mixer, Attention | SparseAttention)
+    attention = load_hy_attention(mixer, weights, path / "self_attn", implementation=implementation)
+    mlp_layer = layer.required_mlp
+    mlp = load_mlp(
+        mlp_layer.body, weights, path / "mlp", "up_proj", "gate_proj", "down_proj", implementation=implementation
     )
-    mlp_layer = replace(
-        mlp_layer,
-        connection=replace(
-            mlp_connection, gates=load_stream_gates(mlp_connection.gates, weights, path / "hc_mlp_layer.hc_pre.hc")
+    post_norm = "mlp.combine_output_norm" if isinstance(mlp, MixtureOfExperts) else "mlp.post_fc2_norm"
+    return load_as_at(
+        lambda m: (m.prologue, m.mixer, m.required_mlp),
+        layer,
+        (
+            prologue,
+            load_sublayer(layer.mixer, attention, "attn", "input_layernorm", "self_attn.post_proj_norm"),
+            load_sublayer(mlp_layer, mlp, "mlp", "post_attention_layernorm", post_norm),
         ),
-        pre_norm=load_optional_rmsnorm(mlp_layer.pre_norm, weights, path / "post_attention_layernorm"),
-        body=mlp,
-        post_norm=load_optional_rmsnorm(mlp_layer.post_norm, weights, mlp_path / post_norm),
     )
-    return load_as_at(lambda m: (m.prologue, m.mixer, m.required_mlp), layer, (prologue, mixer_layer, mlp_layer))
 
 
 def load_hy_v4_flash_decoder(
@@ -213,25 +196,28 @@ def load_hy_v4_flash_decoder(
     *,
     implementation: CompressionImplementation = CompressionImplementation.INFERENCE,
 ) -> Decoder:
-    head = decoder.transformer.residual_head
-    norm = decoder.transformer.output_norm
-    assert isinstance(head, HyperHead) and isinstance(decoder.embedding, UntiedEmbedding) and norm is not None
-    return load_as_at(
-        lambda m: (m.embedding, m.transformer.layers, m.transformer.residual_head, m.transformer.output_norm),
+    transformer = decoder.transformer
+    head = transformer.residual_head
+    assert isinstance(head, HyperHead) and isinstance(decoder.embedding, UntiedEmbedding)
+    embedding = load_untied_embedding(
+        decoder.embedding,
+        weights,
+        ParameterPath("model.embed_tokens"),
+        ParameterPath("lm_head"),
+        implementation=implementation,
+    )
+    gates = load_stream_gates(head.gates, weights, ParameterPath("model.hc_head.hc_head"))
+    layers = tuple(
+        load_hy_layer(layer, weights, index, engram_seed, implementation=implementation)
+        for index, layer in enumerate(transformer.layers)
+    )
+    return replace(
         decoder,
-        (
-            load_untied_embedding(
-                decoder.embedding,
-                weights,
-                ParameterPath("model.embed_tokens"),
-                ParameterPath("lm_head"),
-                implementation=implementation,
-            ),
-            tuple(
-                load_hy_layer(layer, weights, index, engram_seed, implementation=implementation)
-                for index, layer in enumerate(decoder.transformer.layers)
-            ),
-            replace(head, gates=load_stream_gates(head.gates, weights, ParameterPath("model.hc_head.hc_head"))),
-            load_rmsnorm(norm, weights, ParameterPath("model.norm")),
+        embedding=load_as(decoder.embedding, embedding),
+        transformer=replace(
+            transformer,
+            layers=layers,
+            residual_head=replace(head, gates=gates),
+            output_norm=load_optional_rmsnorm(transformer.output_norm, weights, ParameterPath("model.norm")),
         ),
     )

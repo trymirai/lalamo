@@ -1,26 +1,15 @@
-import json
 from dataclasses import dataclass, field, replace
 from itertools import chain
-from pathlib import Path
 
+import cattrs
 import jax
 import jax.numpy as jnp
 import numpy as np
-import pytest
 import torch
+from einops import einsum
 from torch import Tensor, nn
-from transformers.models.hy_v4.modeling_hy_v4 import (
-    HYV4MLP,
-    HYV4Attention,
-    HYV4Config,
-    HYV4Experts,
-    HYV4HyperConnection,
-    HYV4HyperHead,
-    HYV4RMSNorm,
-    HYV4RotaryEmbedding,
-    HYV4TopkRouter,
-    eager_attention_forward,
-)
+from transformers.models.hy_v4 import modeling_hy_v4 as hy
+from transformers.models.hy_v4_vl import modeling_hy_v4_vl as hy_vl
 
 from lalamo.initializer import EmptyInitializer
 from lalamo.model_import.loaders.hy_v4_flash import load_hy_v4_flash_decoder
@@ -33,37 +22,43 @@ from lalamo.utils.torch_interop import torch_to_jax
 from tests.common import assert_close
 
 NUM_TOKENS = 64
+HF_CONFIG = hy.HYV4Config(
+    hidden_size=16,
+    num_hidden_layers=3,
+    vocab_size=64,
+    bos_token_id=0,
+    eos_token_id=3,
+    pad_token_id=7,
+    num_attention_heads=2,
+    max_position_embeddings=NUM_TOKENS,
+    q_lora_rank=12,
+    kv_lora_rank=8,
+    qk_nope_head_dim=8,
+    qk_rope_head_dim=8,
+    v_head_dim=16,
+    intermediate_size=32,
+    moe_intermediate_size=12,
+    n_routed_experts=4,
+    num_experts_per_tok=2,
+    routed_scaling_factor=3.998,
+    swiglu_limit=0.4,
+    indexer_types=["shared"] * 3,
+)
+ROPE_PARAMETERS = {
+    layer: {"rope_type": "default", "rope_theta": theta, "mrope_section": [2, 1, 1]}
+    for layer, theta in (("sliding_attention", 10000), ("deepseek_sparse_attention", 10000000))
+}
 TEXT_CONFIG = {
-    "model_type": "hy_v4_flash",
-    "hidden_size": 16,
-    "num_hidden_layers": 3,
-    "vocab_size": 64,
-    "eos_token_id": 3,
-    "tie_word_embeddings": False,
-    "rms_norm_eps": 1e-5,
+    **HF_CONFIG.to_dict(),
     "sandwich_norm": True,
     "enable_ihc": True,
-    "hc_mult": 4,
-    "hc_eps": 1e-6,
-    "hc_magnitude": 2.0,
     "layer_types": ["deepseek_sparse_attention", "deepseek_sparse_attention", "sliding_attention"],
-    "num_attention_heads": 2,
     "swa_num_attention_heads": 4,
     "sliding_window": 5,
-    "max_position_embeddings": NUM_TOKENS,
-    "rope_parameters": {
-        layer: {"rope_type": "default", "rope_theta": theta, "mrope_section": [2, 1, 1], "mrope_interleaved": True}
-        for layer, theta in (("sliding_attention", 10000), ("deepseek_sparse_attention", 10000000))
-    },
-    "q_lora_rank": 12,
-    "kv_lora_rank": 8,
-    "qk_nope_head_dim": 8,
-    "qk_rope_head_dim": 8,
-    "v_head_dim": 16,
-    "swa_qk_nope_head_dim": 8,
-    "swa_qk_rope_head_dim": 8,
-    "swa_v_head_dim": 16,
-    "attention_bias": False,
+    "rope_parameters": ROPE_PARAMETERS,
+    "swa_qk_nope_head_dim": HF_CONFIG.qk_nope_head_dim,
+    "swa_qk_rope_head_dim": HF_CONFIG.qk_rope_head_dim,
+    "swa_v_head_dim": HF_CONFIG.v_head_dim,
     "use_mla": True,
     "gated_mla": True,
     "gating_type": "elementwise",
@@ -71,42 +66,23 @@ TEXT_CONFIG = {
     "qk_norm": True,
     "full_nope": False,
     "dsa_skip_attn_post_norm": False,
-    "gate_lora_rank": None,
-    "o_lora_rank": None,
-    "gate_groups": 1,
-    "o_groups": 1,
     "use_compressed_indexer": True,
     "compressed_indexer_key_pooling": "gated",
     "compressed_indexer_skip_fine_select": True,
-    "compressed_indexer_reuse_fine_indexer": False,
     "compressed_indexer_num_attention_heads": 8,
     "compressed_indexer_head_dim": 12,
     "compressed_indexer_compress_ratio": 4,
     "compressed_indexer_group_topk": 3,
-    "compressed_indexer_candidate_topk": 12,
-    "index_topk": 12,
     "indexer_types": ["full"] * 3,
-    "mlp_layer_types": ["dense", "sparse", "sparse"],
-    "hidden_act": "silu",
-    "intermediate_size": 32,
-    "moe_intermediate_size": 12,
     "routed_expert_hidden_size": 8,
-    "n_routed_experts": 4,
-    "n_shared_experts": 1,
-    "num_experts_per_tok": 2,
-    "routed_scaling_factor": 3.998,
-    "swiglu_limit": 0.4,
     "moe_router_enable_expert_bias": True,
     "moe_router_use_sigmoid": True,
-    "norm_topk_prob": True,
-    "n_group": 1,
-    "topk_group": 1,
     "engram_layer_ids": [2],
     "engram_layer_head_vocab_sizes": {"2": [[31, 37], [41, 43]]},
     "engram_max_ngram_size": 3,
     "engram_n_embed_per_ngram": 8,
     "engram_n_head_per_ngram": 2,
-    "engram_pad_id": 7,
+    "engram_pad_id": HF_CONFIG.pad_token_id,
     "engram_seed": 0,
     "engram_fp8_embedding": False,
 }
@@ -115,10 +91,8 @@ TEXT_CONFIG = {
 def rotate(x: Tensor, cos: Tensor, sin: Tensor) -> Tensor:
     width = cos.size(-1)
     plain, rotary = x.split([x.size(-1) - width, width], dim=-1)
-    even, odd = rotary.unflatten(-1, (-1, 2)).unbind(-1)
-    cos = cos[:, :, None, : width // 2]
-    sin = sin[:, :, None, : width // 2]
-    return torch.cat([plain, even * cos - odd * sin, even * sin + odd * cos], dim=-1)
+    rotated, _ = hy_vl.apply_rotary_pos_emb(rotary, rotary, cos, sin, unsqueeze_dim=2)
+    return torch.cat([plain, rotated], dim=-1)
 
 
 @dataclass(frozen=True)
@@ -143,7 +117,7 @@ class TorchReference:
         return nn.functional.linear(x, self.parameter(path + ".weight", width, x.size(-1)))
 
     def norm(self, path: str, x: Tensor) -> Tensor:
-        return self.module(path + ".", HYV4RMSNorm(x.size(-1), self.config.rms_norm_eps))(x)
+        return self.module(path + ".", hy.HYV4RMSNorm(x.size(-1), self.config.rms_norm_eps))(x)
 
     def engram(self, path: str, layer_id: int, ids: Tensor, stream: Tensor) -> Tensor:
         config = self.config
@@ -183,7 +157,7 @@ class TorchReference:
             outputs.append(residual + (gate + scale) * signal)
         return torch.where((ids == config.engram_pad_id)[..., None, None], stream, torch.stack(outputs, dim=2))
 
-    def compressed_mask(self, path: str, x: Tensor, latent: Tensor, cos: Tensor, sin: Tensor) -> Tensor:
+    def compressed_indices(self, path: str, x: Tensor, latent: Tensor, cos: Tensor, sin: Tensor) -> Tensor:
         config = self.config
         ratio = config.compressed_indexer_compress_ratio
         heads = config.compressed_indexer_num_attention_heads
@@ -199,44 +173,38 @@ class TorchReference:
         pooled = (values * gates.softmax(dim=2)).sum(2)
         pooled = self.norm(path + "key_norm", pooled)
         pooled = rotate(pooled.unsqueeze(2), cos[:, ::ratio], sin[:, ::ratio]).squeeze(2)
-        scores = torch.einsum("bthd,bgd->bthg", queries, pooled).relu()
-        scores = (scores * weights.unsqueeze(-1)).sum(2) * (width * heads) ** -0.5
+        scores = einsum(queries, pooled, "batch tokens heads width, batch groups width -> batch tokens heads groups")
+        scores = (scores.relu() * weights.unsqueeze(-1)).sum(2) * (width * heads) ** -0.5
         current = torch.arange(x.size(1))[:, None] // ratio
         group = torch.arange(pooled.size(1))
-        scores = scores.masked_fill(group >= current, -torch.inf)
-        top = scores.topk(config.compressed_indexer_group_topk - 1).indices
-        selected = torch.zeros_like(scores, dtype=torch.bool).scatter(-1, top, value=True)
-        return ((selected & (group < current)) | (group == current)).repeat_interleave(ratio, dim=-1)
+        scores = scores.masked_fill(group > current, -torch.inf).masked_fill(group == current, torch.inf)
+        top = scores.topk(config.compressed_indexer_group_topk).indices
+        return (top[..., None] * ratio + torch.arange(ratio)).flatten(-2)
 
-    def attention(self, path: str, index: int, x: Tensor, hf: HYV4Config) -> Tensor:
+    def attention(self, path: str, index: int, x: Tensor) -> Tensor:
         layer_type = self.config.layer_types[index]
         sliding = layer_type == "sliding_attention"
-        hf = replace(
-            hf,
-            num_attention_heads=self.config.swa_num_attention_heads if sliding else self.config.num_attention_heads,
-            rope_parameters={"rope_type": "default", "rope_theta": self.config.rope_parameters[layer_type].rope_theta},
+        heads = self.config.swa_num_attention_heads if sliding else self.config.num_attention_heads
+        hf = hy_vl.HYV4VLTextConfig.from_dict(
+            {**HF_CONFIG.to_dict(), "num_attention_heads": heads, "rope_parameters": ROPE_PARAMETERS[layer_type]},
+            attn_implementation="eager",
         )
-        attention = self.module(path, HYV4Attention(hf, index))
+        attention = self.module(path, hy_vl.HYV4VLAttention(hf, index))
         self.weights[path + "linear_gate.weight"] = self.weights.pop(path + "gate_proj.weight")
         self.weights[path + "learnable_sink_param"] = self.weights.pop(path + "sinks")
         positions = torch.arange(x.size(1))
-        cos, sin = HYV4RotaryEmbedding(hf)(x, positions[None])
-        latent = nn.functional.rms_norm(
-            attention.q_a_proj(x), (hf.q_lora_rank,), attention.q_a_layernorm.weight, hf.rms_norm_eps
-        )
-        query = attention.q_b_proj(latent).unflatten(-1, (hf.num_attention_heads, -1))
-        query = rotate(query, cos, sin).transpose(1, 2)
-        kv, rotary = attention.kv_a_proj_with_mqa(x).split([hf.kv_lora_rank, hf.qk_rope_head_dim], dim=-1)
-        kv = nn.functional.rms_norm(kv, (hf.kv_lora_rank,), attention.kv_a_layernorm.weight, hf.rms_norm_eps)
-        key, value = attention.expand_kv(kv.unsqueeze(1), rotate(rotary.unsqueeze(2), cos, sin).transpose(1, 2))
+        embeddings = hy_vl.HYV4VLRotaryEmbedding(hf)(x, positions[None])
         age = positions[:, None] - positions
+        visible = age >= 0
         if sliding:
-            visible = age[None] < self.config.sliding_window
+            visible = visible & (age < self.config.sliding_window)
+            indices = positions.expand(*x.shape[:2], -1)
         else:
-            visible = self.compressed_mask(path + "compressed_indexer.", x, latent, cos, sin)
-        mask = torch.where(visible[:, None] & (age >= 0), 0.0, -torch.inf)
-        output, _ = eager_attention_forward(attention, query, key, value, mask, attention.scaling)
-        return attention.o_proj(output.flatten(2) * attention.gate_proj(x).sigmoid())
+            latent = attention.q_a_layernorm(attention.q_a_proj(x))
+            indices = self.compressed_indices(path + "compressed_indexer.", x, latent, *embeddings)
+        mask = torch.where(visible[None, None], 0.0, -torch.inf)
+        output, _, _ = attention(x, embeddings, mask, prev_topk_indices=indices)
+        return output
 
     @torch.no_grad()
     def logits(self, ids: Tensor) -> Tensor:
@@ -244,61 +212,42 @@ class TorchReference:
         torch.manual_seed(0)
         embedding = self.parameter("model.embed_tokens.weight", config.vocab_size, config.hidden_size)
         stream = embedding[ids].unsqueeze(2).expand(-1, -1, config.hc_mult, -1)
-        hf = HYV4Config.from_dict(
-            {
-                **TEXT_CONFIG,
-                "pad_token_id": config.engram_pad_id,
-                "bos_token_id": 0,
-                "layer_types": ["indexed_attention"] * config.num_hidden_layers,
-                "indexer_types": ["shared"] * config.num_hidden_layers,
-                "rope_parameters": None,
-            }
-        )
         for index, mlp_type in enumerate(config.mlp_layer_types):
             path = f"model.layers.{index}."
             if index + 1 in config.engram_layer_ids:
                 stream = self.engram(path + "engram_layer.", index + 1, ids, stream)
-            post, x = self.module(path + "hc_attn_layer.hc_pre.hc_", HYV4HyperConnection(hf))(stream)
+            post, x = self.module(path + "hc_attn_layer.hc_pre.hc_", hy.HYV4HyperConnection(HF_CONFIG))(stream)
             x = self.norm(path + "input_layernorm", x)
-            update = self.attention(path + "self_attn.", index, x, hf)
+            update = self.attention(path + "self_attn.", index, x)
             update = self.norm(path + "self_attn.post_proj_norm", update)
             stream = stream + post[..., None] * update.unsqueeze(2)
-            post, x = self.module(path + "hc_mlp_layer.hc_pre.hc_", HYV4HyperConnection(hf))(stream)
+            post, x = self.module(path + "hc_mlp_layer.hc_pre.hc_", hy.HYV4HyperConnection(HF_CONFIG))(stream)
             x = self.norm(path + "post_attention_layernorm", x)
             mlp = path + "mlp."
             if mlp_type == "dense":
-                update = self.module(mlp, HYV4MLP(hf))(x)
+                update = self.module(mlp, hy.HYV4MLP(HF_CONFIG))(x)
                 norm_name = "post_fc2_norm"
             else:
-                _, scores, experts = self.module(mlp + "gate.", HYV4TopkRouter(hf))(x)
-                shared = self.module(mlp + "shared_experts.", HYV4MLP(hf, config.moe_intermediate_size))(x)
+                _, scores, experts = self.module(mlp + "gate.", hy.HYV4TopkRouter(HF_CONFIG))(x)
+                shared = self.module(mlp + "shared_experts.", hy.HYV4MLP(HF_CONFIG, config.moe_intermediate_size))(x)
                 latent = self.linear(mlp + "routed_expert_down_proj", x, config.routed_expert_hidden_size)
-                expert_config = replace(hf, hidden_size=config.routed_expert_hidden_size)
-                routed = self.module(mlp + "experts.", HYV4Experts(expert_config))(
+                expert_config = replace(HF_CONFIG, hidden_size=config.routed_expert_hidden_size)
+                routed = self.module(mlp + "experts.", hy.HYV4Experts(expert_config))(
                     latent.flatten(0, 1), experts, scores
                 )
                 update = shared + self.linear(mlp + "routed_expert_up_proj", routed, config.hidden_size).view_as(x)
                 norm_name = "combine_output_norm"
             update = self.norm(mlp + norm_name, update)
             stream = stream + post[..., None] * update.unsqueeze(2)
-        x = self.module("model.hc_head.hc_head_", HYV4HyperHead(hf))(stream)
+        x = self.module("model.hc_head.hc_head_", hy.HYV4HyperHead(HF_CONFIG))(stream)
         x = self.norm("model.norm", x)
         return self.linear("lm_head", x, config.vocab_size)
 
 
-@pytest.fixture
-def foreign(tmp_path: Path) -> HFHyV4FlashConfig:
-    path = tmp_path / "config.json"
-    path.write_text(json.dumps({"model_type": "hy_v4_flash", "text_config": TEXT_CONFIG}))
-    return HFHyV4FlashConfig.from_json(path)
-
-
-def test_config_round_trip(foreign: HFHyV4FlashConfig) -> None:
-    config = foreign.to_decoder_config({})
-    assert DecoderConfig.from_json(config.to_json()) == config
-
-
-def test_prefill_matches_torch_and_chunked_decoding(foreign: HFHyV4FlashConfig) -> None:
+def test_prefill_matches_torch_and_chunked_decoding() -> None:
+    foreign = cattrs.structure({"model_type": "hy_v4_flash", "text_config": TEXT_CONFIG}, HFHyV4FlashConfig)
+    decoder_config = foreign.to_decoder_config({})
+    assert DecoderConfig.from_json(decoder_config.to_json()) == decoder_config
     config = foreign.text_config
     reference = TorchReference(config)
     ids = (torch.arange(NUM_TOKENS) * 7 + torch.tensor([[0], [13]])) % config.vocab_size
@@ -306,7 +255,7 @@ def test_prefill_matches_torch_and_chunked_decoding(foreign: HFHyV4FlashConfig) 
     weights = {name: torch_to_jax(tensor) for name, tensor in reference.weights.items()}
     sharding = ShardingConfig.replicated(jax.devices("cpu")[:1])
     decoder = load_hy_v4_flash_decoder(
-        foreign.to_decoder_config({}).init(EmptyInitializer(jnp.float32, sharding)), weights, config.engram_seed
+        decoder_config.init(EmptyInitializer(jnp.float32, sharding)), weights, config.engram_seed
     )
     tokens = torch_to_jax(ids.int())
     positions = jnp.broadcast_to(jnp.arange(NUM_TOKENS, dtype=jnp.int32), tokens.shape)

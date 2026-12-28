@@ -36,7 +36,7 @@ from lalamo.modules.utils import call_vmapped, call_vmapped_twice
 
 from .convolutions import CausalConvResult, SeparableCausalConv, SeparableCausalConvConfig
 from .kv_cache import DynamicKVCacheLayer, KeyValueConvState, KVCacheLayer, PagedKVCacheLayer, StaticKVCacheLayer
-from .latent_attention import LatentAttentionProjection, LatentAttentionProjectionConfig
+from .latent_attention import LatentAttentionProjection
 
 __all__ = [
     "Attention",
@@ -264,10 +264,6 @@ class AttentionConfig(TokenMixerConfig):
             )
 
     @property
-    def query_rank(self) -> int | None:
-        return None
-
-    @property
     def supports_paged_decode(self) -> bool:
         return self.stacked_projection_config is None and self.log_scaling_config is None
 
@@ -303,21 +299,17 @@ class AttentionConfig(TokenMixerConfig):
 
 @dataclass(frozen=True, kw_only=True)
 class LatentAttentionConfig(AttentionConfig):
-    latent_projection_config: LatentAttentionProjectionConfig
+    query_rank: int
+    key_value_rank: int
+    rope_dim: int
+    latent_norm_config: NormalizationConfig
 
     def __post_init__(self) -> None:
         super().__post_init__()
-        if (
-            self.stacked_projection_config is not None
-            or self.is_kv_sharing
-            or self.num_groups != self.num_heads
-            or self.latent_projection_config.rope_dim > self.head_dim
-        ):
+        if self.stacked_projection_config is not None or self.is_kv_sharing or self.num_groups != self.num_heads:
             raise ValueError("Latent projections require their own key and value for each query head.")
-
-    @property
-    def query_rank(self) -> int:
-        return self.latent_projection_config.query_rank
+        if self.rope_dim % 2 or self.rope_dim > self.head_dim:
+            raise ValueError("Rotary dimensions must form pairs and fit the attention head width.")
 
     @property
     def supports_paged_decode(self) -> bool:
@@ -328,13 +320,20 @@ class LatentAttentionConfig(AttentionConfig):
     ) -> "Attention":
         if fused_projection_dims:
             raise ValueError("Latent attention does not support fused indexer projections.")
-        latent = self.latent_projection_config
-        output_dims = (latent.query_rank, latent.key_value_rank, latent.rope_dim)
+        linear = self.qkvg_projection_config
+        query_dim = self.num_heads * self.head_dim
+        key_value_dim = self.num_heads * (2 * self.head_dim - self.rope_dim)
+        output_dims = (self.query_rank, self.key_value_rank, self.rope_dim)
         if self.has_gate:
-            output_dims = (*output_dims, self.num_heads * self.head_dim)
+            output_dims = (*output_dims, query_dim)
         return replace(
             _init_attention(self, initializer, model_dim, output_dims),
-            latent_projection=latent.init(initializer, self.qkvg_projection_config, self.num_heads, self.head_dim),
+            latent_projection=LatentAttentionProjection(
+                query_norm=self.latent_norm_config.init(initializer, self.query_rank),
+                key_value_norm=self.latent_norm_config.init(initializer, self.key_value_rank),
+                query=linear.init(initializer, self.query_rank, (query_dim,), has_biases=False),
+                key_value=linear.init(initializer, self.key_value_rank, (key_value_dim,), has_biases=False),
+            ),
         )
 
 
@@ -534,7 +533,6 @@ class Attention(TokenMixerBase[AttentionConfig, KVCacheLayer, Float[Array, "suff
             projections = self.latent_projection(
                 project(keychain=qkvg_keychain),
                 self.config.num_heads,
-                self.config.head_dim,
                 forward_pass_config.matmul_config,
                 keychain=latent_keychain,
             )

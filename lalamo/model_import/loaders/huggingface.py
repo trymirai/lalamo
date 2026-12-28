@@ -680,10 +680,8 @@ def load_moe(
 
     expert_bias = None
     if module.expert_bias is not None:
-        bias_path = _first_path(weights_dict, (path / "expert_bias", path / "gate.e_score_correction_bias"))
-        if bias_path is None:
-            raise KeyError(f"Could not find expert bias under {path}.")
-        expert_bias = weights_dict[bias_path]
+        bias_name = "expert_bias" if path / "expert_bias" in weights_dict else "gate.e_score_correction_bias"
+        expert_bias = weights_dict[path / bias_name]
 
     latent = module.latent_projection
     if latent is not None:

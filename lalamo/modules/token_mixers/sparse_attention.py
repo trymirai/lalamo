@@ -24,7 +24,6 @@ from lalamo.modules.token_mixer import (
     TokenMixerResult,
 )
 from lalamo.modules.utils import call_vmapped, call_vmapped_twice
-from lalamo.weight_matrix import MatmulConfig
 
 from .attention import Attention, AttentionConfig, SparseMask
 from .indexer_cache import (
@@ -66,10 +65,6 @@ class SparseAttentionIndexerConfig(LalamoConfig):
                 f"token_budget ({self.token_budget}) must be divisible by"
                 f" compression_ratio ({self.compression_ratio})",
             )
-
-    @property
-    def query_rank(self) -> int | None:
-        return None
 
     @property
     def block_budget(self) -> int:
@@ -130,19 +125,14 @@ class GatedIndexerConfig(LalamoConfig):
         return ()
 
     def init(self, initializer: Initializer, model_dim: int) -> "GatedIndexer":
+        linear = partial(self.projection_config.init, initializer, has_biases=False)
         return GatedIndexer(
             config=self,
             sharding_config=initializer.sharding_config,
-            query=self.projection_config.init(
-                initializer, self.query_rank, (self.num_heads * self.head_dim,), has_biases=False
-            ),
-            token_key_and_weight=self.projection_config.init(
-                initializer, model_dim, (self.head_dim, self.num_heads), has_biases=False
-            ),
+            query=linear(self.query_rank, (self.num_heads * self.head_dim,)),
+            token_key_and_weight=linear(model_dim, (self.head_dim, self.num_heads)),
             token_key_norm=self.norm_config.init(initializer, self.head_dim),
-            value_gate=self.projection_config.init(
-                initializer, self.head_dim, (self.head_dim, self.head_dim), has_biases=False
-            ),
+            value_gate=linear(self.head_dim, (self.head_dim, self.head_dim)),
             position_bias=initializer.zeros((self.compression_ratio, self.head_dim), dtype=jnp.float32),
             key_norm=self.norm_config.init(initializer, self.head_dim),
         )
@@ -436,23 +426,6 @@ class GatedIndexer(_BlockIndexer):
         tail_lengths = (path_lengths - 1) % self.config.compression_ratio + 1
         return visible_blocks & (path_lengths < path_lengths[:, None]), tail_lengths, block_budget - 1
 
-    def compress_blocks(
-        self,
-        grouped_keys: Float[Array, "blocks ratio channels"],
-        block_start_embeddings: PositionalEmbeddings,
-        key_norm: Normalization,
-        *,
-        matmul_config: MatmulConfig,
-        keychain: Keychain,
-    ) -> Float[Array, "blocks channels"]:
-        values, gates = call_vmapped_twice(
-            self.value_gate, grouped_keys, forward_pass_config=matmul_config, keychain=keychain
-        )
-        weights = jax.nn.softmax(gates + self.position_bias, axis=1)
-        pooled = jnp.sum(weights * values, axis=1)
-        keys = rotary_first(call_vmapped(key_norm, pooled), block_start_embeddings.head_dim)
-        return block_start_embeddings.apply(keys)
-
     def __call__(
         self,
         inputs: Float[Array, "tokens channels"],
@@ -478,6 +451,20 @@ class GatedIndexer(_BlockIndexer):
             self.token_key_and_weight, inputs, forward_pass_config=matmul_config, keychain=token_key
         )
         keys = call_vmapped(self.token_key_norm, keys)
+
+        def compress(
+            grouped_keys: Float[Array, "blocks ratio channels"],
+            block_start_embeddings: PositionalEmbeddings,
+            key_norm: Normalization,
+        ) -> Float[Array, "blocks channels"]:
+            values, gates = call_vmapped_twice(
+                self.value_gate, grouped_keys, forward_pass_config=matmul_config, keychain=pooling_key
+            )
+            weights = jax.nn.softmax(gates + self.position_bias, axis=1)
+            pooled = jnp.sum(weights * values, axis=1)
+            normalized = call_vmapped(key_norm, pooled)
+            return block_start_embeddings.apply(rotary_first(normalized, block_start_embeddings.head_dim))
+
         return self.select(
             queries,
             keys,
@@ -487,7 +474,7 @@ class GatedIndexer(_BlockIndexer):
             suffix_mask,
             length_without_padding,
             forward_pass_config,
-            compress=partial(self.compress_blocks, matmul_config=matmul_config, keychain=pooling_key),
+            compress=compress,
         )
 
 
@@ -500,7 +487,6 @@ class SparseAttentionConfig(TokenMixerConfig):
         config = self.attention_config
         if (
             not config.is_causal
-            or config.query_rank != self.indexer_config.query_rank
             or config.sliding_window_size is not None
             or config.is_kv_sharing
             or config.has_qkvg_biases
