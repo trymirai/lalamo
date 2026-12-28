@@ -456,21 +456,21 @@ class SigmoidRouting(RoutingFunction):
 class LatentProjectionConfig(LalamoConfig):
     latent_dim: int
     linear_config: LinearConfig
-    norm_config: NormalizationConfig
+    norm_config: NormalizationConfig | None
 
     def init(self, initializer: Initializer, model_dim: int) -> "LatentProjection":
         return LatentProjection(
             config=self,
             sharding_config=initializer.sharding_config,
             down_projection=self.linear_config.init(initializer, model_dim, (self.latent_dim,), has_biases=False),
-            norm=self.norm_config.init(initializer, self.latent_dim),
+            norm=self.norm_config.init(initializer, self.latent_dim) if self.norm_config is not None else None,
             up_projection=self.linear_config.init(initializer, self.latent_dim, (model_dim,), has_biases=False),
         )
 
 
 class LatentProjection(LalamoModule[LatentProjectionConfig]):
     down_projection: Linear
-    norm: Normalization
+    norm: Normalization | None
     up_projection: Linear
 
     def down(
@@ -482,7 +482,9 @@ class LatentProjection(LalamoModule[LatentProjectionConfig]):
     def up(
         self, latent: Float[Array, " latent"], forward_pass_config: MatmulConfig, *, keychain: Keychain
     ) -> Float[Array, " channels"]:
-        (outputs,) = self.up_projection(self.norm(latent), forward_pass_config=forward_pass_config, keychain=keychain)
+        if self.norm is not None:
+            latent = self.norm(latent)
+        (outputs,) = self.up_projection(latent, forward_pass_config=forward_pass_config, keychain=keychain)
         return outputs
 
 
@@ -500,6 +502,7 @@ class MixtureOfExpertsConfig(MLPConfig):
     expert_hidden_dim: int
     gate_config: LinearConfig | None = None
     latent_projection_config: LatentProjectionConfig | None = None
+    shared_expert_config: DenseMLPConfig | None = None
 
     @property
     def mixture_size(self) -> int:
@@ -521,7 +524,7 @@ class MixtureOfExpertsConfig(MLPConfig):
             self.expert_hidden_dim,
         )
         if self.num_shared_experts > 0:
-            shared_experts = self.expert_config.init_mixture(
+            shared_experts = (self.shared_expert_config or self.expert_config).init_mixture(
                 initializer,
                 self.num_shared_experts,
                 model_dim,

@@ -15,7 +15,7 @@ from lalamo.modules.classifier import Classifier
 from lalamo.modules.decoder import Decoder
 from lalamo.modules.embedding import TiedEmbedding, UntiedEmbedding
 from lalamo.modules.linear import Linear
-from lalamo.modules.mlp import DenseMLP, MixtureOfExperts, MLPBase
+from lalamo.modules.mlp import DenseMLP, LatentProjection, MixtureOfExperts, MLPBase
 from lalamo.modules.ngram_injection import NGramInjection, NGramInjectionConfig
 from lalamo.modules.normalization import Normalization
 from lalamo.modules.residual import (
@@ -31,7 +31,7 @@ from lalamo.modules.token_mixers.convolutions import SeparableCausalConv
 from lalamo.modules.token_mixers.deltanet import DeltaNet, DeltaNetConfig
 from lalamo.modules.token_mixers.mamba import Mamba2, Mamba2Config
 from lalamo.modules.token_mixers.short_conv import ShortConv, ShortConvConfig
-from lalamo.modules.token_mixers.sparse_attention import SparseAttention, SparseAttentionConfig
+from lalamo.modules.token_mixers.sparse_attention import SparseAttention, SparseAttentionConfig, SparseAttentionIndexer
 from lalamo.modules.transformer_layer import TransformerLayer
 from lalamo.utils.parameter_path import ParameterPath
 from lalamo.utils.sharding import ShardingConfig
@@ -40,7 +40,13 @@ from lalamo.weight_matrix import CompressionImplementation, EmbeddingMatrix, Lay
 
 from .common import load_full_precision
 
-__all__ = ["load_huggingface_decoder", "load_linear", "load_optional_rmsnorm", "load_rmsnorm"]
+__all__ = [
+    "load_huggingface_decoder",
+    "load_latent_projection",
+    "load_linear",
+    "load_optional_rmsnorm",
+    "load_rmsnorm",
+]
 
 
 AWQ_UINT4_REVERSE_ORDER = jnp.array([0, 4, 1, 5, 2, 6, 3, 7], dtype=jnp.int32)
@@ -484,6 +490,25 @@ def load_mlp(
     raise TypeError(f"Unsupported module type for loading: {type(module)}")
 
 
+def load_latent_projection(
+    module: LatentProjection,
+    weights_dict: Mapping[str, Array],
+    path: ParameterPath,
+    *,
+    implementation: CompressionImplementation = CompressionImplementation.INFERENCE,
+) -> LatentProjection:
+    return replace(
+        module,
+        down_projection=load_linear(
+            module.down_projection, weights_dict, path / "routed_expert_down_proj", implementation=implementation
+        ),
+        norm=load_optional_rmsnorm(module.norm, weights_dict, path / "routed_expert_norm"),
+        up_projection=load_linear(
+            module.up_projection, weights_dict, path / "routed_expert_up_proj", implementation=implementation
+        ),
+    )
+
+
 def load_moe(
     module: MixtureOfExperts,
     weights_dict: Mapping[str, Array],
@@ -558,6 +583,8 @@ def load_moe(
             if num_shared != 1:
                 raise ValueError("Single shared expert path found but num_shared_experts != 1.")
             shared_paths = (path / "shared_expert",)
+        elif num_shared == 1 and (path / "shared_experts" / "up_proj.weight") in weights_dict:
+            shared_paths = (path / "shared_experts",)
         elif (path / "shared_experts" / "0" / "up_proj.weight") in weights_dict:
             shared_paths = tuple(path / "shared_experts" / str(idx) for idx in range(num_shared))
         else:
@@ -653,12 +680,19 @@ def load_moe(
 
     expert_bias = None
     if module.expert_bias is not None:
-        expert_bias = weights_dict[path / "expert_bias"]
+        bias_path = _first_path(weights_dict, (path / "expert_bias", path / "gate.e_score_correction_bias"))
+        if bias_path is None:
+            raise KeyError(f"Could not find expert bias under {path}.")
+        expert_bias = weights_dict[bias_path]
+
+    latent = module.latent_projection
+    if latent is not None:
+        latent = load_latent_projection(latent, weights_dict, path, implementation=implementation)
 
     return load_as_at(
-        lambda m: (m.router, m.routed_experts, m.shared_experts, m.gate, m.expert_bias),
+        lambda m: (m.router, m.routed_experts, m.shared_experts, m.gate, m.expert_bias, m.latent_projection),
         module,
-        (router, routed_experts, shared_experts, gate, expert_bias),
+        (router, routed_experts, shared_experts, gate, expert_bias, latent),
     )
 
 
@@ -803,12 +837,16 @@ def load_sparse_attention(
 ) -> SparseAttention:
     attention = load_attention(module.attention, weights_dict, path, implementation=implementation)
     indexer_path = path / "indexer"
-    indexer_query_norm = load_rmsnorm(module.indexer.query_norm, weights_dict, indexer_path / "q_layernorm")
-    indexer_key_norm = load_rmsnorm(module.indexer.key_norm, weights_dict, indexer_path / "k_layernorm")
-    return load_as_at(
-        lambda m: (m.attention, m.indexer.query_norm, m.indexer.key_norm),
+    indexer = module.indexer
+    assert isinstance(indexer, SparseAttentionIndexer)
+    return replace(
         module,
-        (attention, indexer_query_norm, indexer_key_norm),
+        attention=attention,
+        indexer=replace(
+            indexer,
+            query_norm=load_rmsnorm(indexer.query_norm, weights_dict, indexer_path / "q_layernorm"),
+            key_norm=load_rmsnorm(indexer.key_norm, weights_dict, indexer_path / "k_layernorm"),
+        ),
     )
 
 

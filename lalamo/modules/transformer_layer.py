@@ -391,8 +391,8 @@ class TransformerLayerConfig(LalamoConfig):
             sublayer.output_conv_config is not None for sublayer in (self.mixer, self.mlp) if sublayer is not None
         )
         mixer_config = self.mixer.body_config
-        is_paged = isinstance(mixer_config, SparseAttentionConfig) or (
-            isinstance(mixer_config, AttentionConfig) and mixer_config.supports_paged_decode
+        is_paged = (
+            isinstance(mixer_config, AttentionConfig | SparseAttentionConfig) and mixer_config.supports_paged_decode
         )
         if has_stateful_parts and is_paged:
             raise ValueError("Paged attention mixers support neither stateful stream ops nor output convolutions.")

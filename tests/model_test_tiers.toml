@@ -48,6 +48,7 @@ standard = [
 ]
 extra = [
   "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+  "tencent/Hy4.1-flash",
   "Qwen/Qwen3.8-Flash-Next",
   "Qwen/Qwen4-35B-A3B",
   "thinkingmachines/Inkling-2-Mini",

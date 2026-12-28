@@ -18,7 +18,7 @@ from lalamo.utils.parameter_path import ParameterPath
 from lalamo.utils.surgery import load_as_at
 
 from .common import load_linear_matrix
-from .huggingface import load_linear, load_rmsnorm, load_untied_embedding
+from .huggingface import load_latent_projection, load_linear, load_rmsnorm, load_untied_embedding
 from .utils import decode_mxfp4
 
 __all__ = ["load_nemo_chonk_decoder"]
@@ -106,12 +106,7 @@ def load_nemo_chonk_moe(
         (
             load_linear(module.router, weights_dict, path / "gate"),
             weights_dict[path / "router_biases"],
-            replace(
-                latent,
-                down_projection=load_linear(latent.down_projection, weights_dict, path / "routed_expert_down_proj"),
-                norm=load_rmsnorm(latent.norm, weights_dict, path / "routed_expert_norm"),
-                up_projection=load_linear(latent.up_projection, weights_dict, path / "routed_expert_up_proj"),
-            ),
+            load_latent_projection(latent, weights_dict, path),
             load_experts(module.routed_experts.up_projection, "w1"),
             load_experts(module.routed_experts.down_projection, "w2"),
         ),

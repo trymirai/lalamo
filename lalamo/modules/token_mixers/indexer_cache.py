@@ -1,5 +1,6 @@
 import math
 from abc import abstractmethod
+from collections.abc import Callable
 from dataclasses import replace
 from typing import Self
 
@@ -16,7 +17,19 @@ from lalamo.modules.token_mixer import StateLayerBase
 from lalamo.modules.utils import call_vmapped
 from lalamo.utils.sharding import ShardingConfig
 
-__all__ = ["DynamicIndexerCacheLayer", "IndexerCacheLayer", "StaticIndexerCacheLayer"]
+__all__ = [
+    "BlockCompression",
+    "DynamicIndexerCacheLayer",
+    "IndexerCacheLayer",
+    "StaticIndexerCacheLayer",
+    "compress_blocks",
+]
+
+
+type BlockCompression = Callable[
+    [Float[Array, "blocks ratio head_channels"], PositionalEmbeddings, Normalization],
+    Float[Array, "blocks head_channels"],
+]
 
 
 def compress_blocks(
@@ -87,12 +100,14 @@ class IndexerCacheLayer(StateLayerBase):
         positional_embeddings: PositionalEmbeddings,
         key_norm: Normalization,
         block_positions: Int[Array, "blocks ratio"],
+        *,
+        compress: BlockCompression = compress_blocks,
     ) -> Float[Array, "blocks head_channels"]:
         history_keys, history_cosines, history_sines = self.histories(added_keys, positional_embeddings)
         first_history_position = self.num_tokens - (self.compression_ratio - 1)
         block_tokens = block_positions - first_history_position
         block_starts = block_tokens[:, 0]
-        return compress_blocks(
+        return compress(
             history_keys[block_tokens],
             PositionalEmbeddings(cosines=history_cosines[block_starts], sines=history_sines[block_starts]),
             key_norm,
@@ -104,6 +119,8 @@ class IndexerCacheLayer(StateLayerBase):
         positional_embeddings: PositionalEmbeddings,
         key_norm: Normalization,
         added_length: Int[Array, ""] | int | None = None,
+        *,
+        compress: BlockCompression = compress_blocks,
     ) -> Self:
         self.raise_if_batched()
         num_new_tokens, _ = added_keys.shape
@@ -122,7 +139,7 @@ class IndexerCacheLayer(StateLayerBase):
             )
             for history in histories
         )
-        rotated_keys = compress_blocks(
+        rotated_keys = compress(
             rearrange(block_keys, "(blocks ratio) head_channels -> blocks ratio head_channels", ratio=ratio),
             PositionalEmbeddings(cosines=block_cosines[::ratio], sines=block_sines[::ratio]),
             key_norm,

@@ -1,6 +1,8 @@
 from dataclasses import dataclass
+from functools import partial
 from typing import NamedTuple
 
+import equinox as eqx
 import jax
 from einops import einsum, rearrange
 from jax import numpy as jnp
@@ -22,12 +24,22 @@ from lalamo.modules.token_mixer import (
     TokenMixerResult,
 )
 from lalamo.modules.utils import call_vmapped, call_vmapped_twice
+from lalamo.weight_matrix import MatmulConfig
 
-from .attention import Attention, AttentionConfig, SparseMask, _init_attention
-from .indexer_cache import DynamicIndexerCacheLayer, IndexerCacheLayer, StaticIndexerCacheLayer
+from .attention import Attention, AttentionConfig, SparseMask
+from .indexer_cache import (
+    BlockCompression,
+    DynamicIndexerCacheLayer,
+    IndexerCacheLayer,
+    StaticIndexerCacheLayer,
+    compress_blocks,
+)
 from .kv_cache import KVCacheLayer, tree_ancestor_mask
+from .latent_attention import rotary_first
 
 __all__ = [
+    "GatedIndexer",
+    "GatedIndexerConfig",
     "IndexerSelection",
     "SparseAttention",
     "SparseAttentionConfig",
@@ -54,6 +66,10 @@ class SparseAttentionIndexerConfig(LalamoConfig):
                 f"token_budget ({self.token_budget}) must be divisible by"
                 f" compression_ratio ({self.compression_ratio})",
             )
+
+    @property
+    def query_rank(self) -> int | None:
+        return None
 
     @property
     def block_budget(self) -> int:
@@ -92,6 +108,43 @@ class WeightedSparseAttentionIndexerConfig(SparseAttentionIndexerConfig):
                 initializer, model_dim, (self.head_dim, self.num_heads), has_biases=False
             ),
             key_norm=self.key_norm_config.init(initializer, input_dim=self.head_dim),
+        )
+
+
+@dataclass(frozen=True)
+class GatedIndexerConfig(LalamoConfig):
+    projection_config: LinearConfig
+    norm_config: NormalizationConfig
+    num_heads: int
+    head_dim: int
+    compression_ratio: int
+    block_budget: int
+    query_rank: int
+
+    def __post_init__(self) -> None:
+        if self.block_budget < 2:
+            raise ValueError("Gated indexing needs at least two blocks including the current block.")
+
+    @property
+    def fused_projection_dims(self) -> tuple[int, ...]:
+        return ()
+
+    def init(self, initializer: Initializer, model_dim: int) -> "GatedIndexer":
+        return GatedIndexer(
+            config=self,
+            sharding_config=initializer.sharding_config,
+            query=self.projection_config.init(
+                initializer, self.query_rank, (self.num_heads * self.head_dim,), has_biases=False
+            ),
+            token_key_and_weight=self.projection_config.init(
+                initializer, model_dim, (self.head_dim, self.num_heads), has_biases=False
+            ),
+            token_key_norm=self.norm_config.init(initializer, self.head_dim),
+            value_gate=self.projection_config.init(
+                initializer, self.head_dim, (self.head_dim, self.head_dim), has_biases=False
+            ),
+            position_bias=initializer.zeros((self.compression_ratio, self.head_dim), dtype=jnp.float32),
+            key_norm=self.norm_config.init(initializer, self.head_dim),
         )
 
 
@@ -216,13 +269,77 @@ def tail_positions(
     return jnp.where(is_tail, window_positions, -1)
 
 
-class SparseAttentionIndexer(LalamoModule[SparseAttentionIndexerConfig]):
+class _BlockIndexer(LalamoModule[SparseAttentionIndexerConfig | GatedIndexerConfig]):
+    key_norm: eqx.AbstractVar[Normalization]
+
+    def block_candidates(
+        self, suffix_mask: Bool[Array, "tokens tokens"], path_lengths: Int[Array, " tokens"]
+    ) -> tuple[Bool[Array, "tokens tokens"], Int[Array, " tokens"], int]:
+        tail_lengths = path_lengths % self.config.compression_ratio
+        return suffix_mask & (tail_lengths == 0), tail_lengths, self.config.block_budget
+
+    def select(
+        self,
+        queries: Float[Array, "suffix_tokens heads head_channels"],
+        raw_keys: Float[Array, "suffix_tokens head_channels"],
+        head_weights: Float[Array, "suffix_tokens heads"] | None,
+        positional_embeddings: PositionalEmbeddings,
+        state: IndexerCacheLayer | None,
+        suffix_mask: Bool[Array, "suffix_tokens suffix_tokens"],
+        length_without_padding: Int[Array, ""] | int | None,
+        forward_pass_config: MixerForwardPassConfig,
+        *,
+        compress: BlockCompression = compress_blocks,
+    ) -> IndexerSelection:
+        if state is None:
+            state = DynamicIndexerCacheLayer.empty(self.config.compression_ratio, self.config.head_dim, raw_keys.dtype)
+        ratio = self.config.compression_ratio
+        num_suffix_tokens, _ = raw_keys.shape
+
+        path_lengths = state.num_tokens + jnp.sum(suffix_mask, axis=1, dtype=jnp.int32)
+        window_positions = path_window_positions_at_ratio(suffix_mask, path_lengths, state.num_tokens, ratio)
+        suffix_block_keys = state.compressed_blocks_at(
+            raw_keys, positional_embeddings, self.key_norm, window_positions, compress=compress
+        )
+        visible_blocks, tail_lengths, block_budget = self.block_candidates(suffix_mask, path_lengths)
+
+        scores = candidate_scores(
+            queries,
+            state.compressed_keys,
+            state.num_tokens // ratio,
+            suffix_block_keys,
+            visible_blocks,
+            head_weights,
+        )
+        top_blocks = select_top_blocks(
+            scores,
+            min(block_budget, state.num_blocks + num_suffix_tokens),
+            forward_pass_config,
+        )
+
+        positions = jnp.concatenate(
+            [
+                selected_block_positions(top_blocks, state.num_blocks, window_positions),
+                tail_positions(window_positions, tail_lengths),
+            ],
+            axis=1,
+        )
+        return IndexerSelection(
+            sparse_mask=SparseMask(positions=positions),
+            state=state.extend(
+                raw_keys, positional_embeddings, self.key_norm, length_without_padding, compress=compress
+            ),
+        )
+
+
+class SparseAttentionIndexer(_BlockIndexer):
     query_norm: Normalization
     key_norm: Normalization
 
     def __call__(
         self,
-        projection: Float[Array, "suffix_tokens projection_channels"],
+        inputs: Float[Array, "suffix_tokens channels"],  # noqa: ARG002
+        projection: Float[Array, "suffix_tokens projection_channels"] | None,
         positional_embeddings: PositionalEmbeddings | None,
         state: IndexerCacheLayer | None,
         suffix_mask: Bool[Array, "suffix_tokens suffix_tokens"],
@@ -233,6 +350,7 @@ class SparseAttentionIndexer(LalamoModule[SparseAttentionIndexerConfig]):
     ) -> IndexerSelection:
         if positional_embeddings is None:
             raise ValueError("Sparse attention requires positional embeddings")
+        assert projection is not None
         raw_queries, raw_keys = jnp.split(projection, [self.config.num_heads * self.config.head_dim], axis=-1)
         query_heads = rearrange(
             raw_queries,
@@ -253,55 +371,6 @@ class SparseAttentionIndexer(LalamoModule[SparseAttentionIndexerConfig]):
             forward_pass_config,
         )
 
-    def select(
-        self,
-        queries: Float[Array, "suffix_tokens heads head_channels"],
-        raw_keys: Float[Array, "suffix_tokens head_channels"],
-        head_weights: Float[Array, "suffix_tokens heads"] | None,
-        positional_embeddings: PositionalEmbeddings,
-        state: IndexerCacheLayer | None,
-        suffix_mask: Bool[Array, "suffix_tokens suffix_tokens"],
-        length_without_padding: Int[Array, ""] | int | None,
-        forward_pass_config: MixerForwardPassConfig,
-    ) -> IndexerSelection:
-        if state is None:
-            state = DynamicIndexerCacheLayer.empty(self.config.compression_ratio, self.config.head_dim, raw_keys.dtype)
-        ratio = self.config.compression_ratio
-        num_suffix_tokens, _ = raw_keys.shape
-
-        path_lengths = state.num_tokens + jnp.sum(suffix_mask, axis=1, dtype=jnp.int32)
-        window_positions = path_window_positions_at_ratio(suffix_mask, path_lengths, state.num_tokens, ratio)
-        suffix_block_keys = state.compressed_blocks_at(
-            raw_keys, positional_embeddings, self.key_norm, window_positions
-        )
-        completes_block = path_lengths % ratio == 0
-
-        scores = candidate_scores(
-            queries,
-            state.compressed_keys,
-            state.num_tokens // ratio,
-            suffix_block_keys,
-            suffix_mask & completes_block[None, :],
-            head_weights,
-        )
-        top_blocks = select_top_blocks(
-            scores,
-            min(self.config.block_budget, state.num_blocks + num_suffix_tokens),
-            forward_pass_config,
-        )
-
-        positions = jnp.concatenate(
-            [
-                selected_block_positions(top_blocks, state.num_blocks, window_positions),
-                tail_positions(window_positions, path_lengths % ratio),
-            ],
-            axis=1,
-        )
-        return IndexerSelection(
-            sparse_mask=SparseMask(positions=positions),
-            state=state.extend(raw_keys, positional_embeddings, self.key_norm, length_without_padding),
-        )
-
 
 class WeightedSparseAttentionIndexer(SparseAttentionIndexer):
     query_projection: Linear
@@ -309,7 +378,8 @@ class WeightedSparseAttentionIndexer(SparseAttentionIndexer):
 
     def __call__(
         self,
-        projection: Float[Array, "suffix_tokens channels"],
+        inputs: Float[Array, "suffix_tokens channels"],
+        projection: Float[Array, "suffix_tokens projection_channels"] | None,  # noqa: ARG002
         positional_embeddings: PositionalEmbeddings | None,
         state: IndexerCacheLayer | None,
         suffix_mask: Bool[Array, "suffix_tokens suffix_tokens"],
@@ -323,17 +393,17 @@ class WeightedSparseAttentionIndexer(SparseAttentionIndexer):
         query_keychain, key_keychain = keychain.split()
         (raw_queries,) = call_vmapped(
             self.query_projection,
-            call_vmapped(self.query_norm, projection),
+            call_vmapped(self.query_norm, inputs),
             forward_pass_config=forward_pass_config.matmul_config,
             keychain=query_keychain,
         )
         raw_keys, head_weights = call_vmapped(
             self.key_projection,
-            projection,
+            inputs,
             forward_pass_config=forward_pass_config.matmul_config,
             keychain=key_keychain,
         )
-        num_suffix_tokens, _ = projection.shape
+        num_suffix_tokens, _ = inputs.shape
         return self.select(
             rearrange(
                 raw_queries,
@@ -350,16 +420,87 @@ class WeightedSparseAttentionIndexer(SparseAttentionIndexer):
         )
 
 
+class GatedIndexer(_BlockIndexer):
+    query: Linear
+    token_key_and_weight: Linear
+    token_key_norm: Normalization
+    value_gate: Linear
+    position_bias: Float[Array, "ratio channels"]
+    key_norm: Normalization
+
+    # The block holding the current token is always attended to, even when it is complete.
+    def block_candidates(
+        self, suffix_mask: Bool[Array, "tokens tokens"], path_lengths: Int[Array, " tokens"]
+    ) -> tuple[Bool[Array, "tokens tokens"], Int[Array, " tokens"], int]:
+        visible_blocks, _, block_budget = super().block_candidates(suffix_mask, path_lengths)
+        tail_lengths = (path_lengths - 1) % self.config.compression_ratio + 1
+        return visible_blocks & (path_lengths < path_lengths[:, None]), tail_lengths, block_budget - 1
+
+    def compress_blocks(
+        self,
+        grouped_keys: Float[Array, "blocks ratio channels"],
+        block_start_embeddings: PositionalEmbeddings,
+        key_norm: Normalization,
+        *,
+        matmul_config: MatmulConfig,
+        keychain: Keychain,
+    ) -> Float[Array, "blocks channels"]:
+        values, gates = call_vmapped_twice(
+            self.value_gate, grouped_keys, forward_pass_config=matmul_config, keychain=keychain
+        )
+        weights = jax.nn.softmax(gates + self.position_bias, axis=1)
+        pooled = jnp.sum(weights * values, axis=1)
+        keys = rotary_first(call_vmapped(key_norm, pooled), block_start_embeddings.head_dim)
+        return block_start_embeddings.apply(keys)
+
+    def __call__(
+        self,
+        inputs: Float[Array, "tokens channels"],
+        projection: Float[Array, "tokens query_rank"] | None,
+        positional_embeddings: PositionalEmbeddings | None,
+        state: IndexerCacheLayer | None,
+        suffix_mask: Bool[Array, "tokens tokens"],
+        length_without_padding: Int[Array, ""] | int | None,
+        forward_pass_config: MixerForwardPassConfig,
+        *,
+        keychain: Keychain,
+    ) -> IndexerSelection:
+        assert projection is not None and positional_embeddings is not None
+        query_key, token_key, pooling_key = keychain.split(3)
+        matmul_config = forward_pass_config.matmul_config
+        (queries,) = call_vmapped(self.query, projection, forward_pass_config=matmul_config, keychain=query_key)
+        queries = rearrange(
+            queries, "tokens (heads head_channels) -> tokens heads head_channels", heads=self.config.num_heads
+        )
+        queries = rotary_first(queries, positional_embeddings.head_dim)
+        queries = call_vmapped(positional_embeddings.apply, queries, in_axes=1, out_axes=1)
+        keys, head_weights = call_vmapped(
+            self.token_key_and_weight, inputs, forward_pass_config=matmul_config, keychain=token_key
+        )
+        keys = call_vmapped(self.token_key_norm, keys)
+        return self.select(
+            queries,
+            keys,
+            head_weights,
+            positional_embeddings,
+            state,
+            suffix_mask,
+            length_without_padding,
+            forward_pass_config,
+            compress=partial(self.compress_blocks, matmul_config=matmul_config, keychain=pooling_key),
+        )
+
+
 @dataclass(frozen=True)
 class SparseAttentionConfig(TokenMixerConfig):
     attention_config: AttentionConfig
-    indexer_config: SparseAttentionIndexerConfig | WeightedSparseAttentionIndexerConfig
+    indexer_config: SparseAttentionIndexerConfig | WeightedSparseAttentionIndexerConfig | GatedIndexerConfig
 
     def __post_init__(self) -> None:
         config = self.attention_config
         if (
             not config.is_causal
-            or config.has_sinks
+            or config.query_rank != self.indexer_config.query_rank
             or config.sliding_window_size is not None
             or config.is_kv_sharing
             or config.has_qkvg_biases
@@ -367,17 +508,17 @@ class SparseAttentionConfig(TokenMixerConfig):
         ):
             raise ValueError("Unsupported sparse attention configuration")
 
+    @property
+    def supports_paged_decode(self) -> bool:
+        return self.attention_config.supports_paged_decode
+
     def init(self, initializer: Initializer, model_dim: int) -> "SparseAttention":
-        config = self.attention_config
-        q_dim = config.num_heads * config.head_dim
-        kv_dim = config.num_groups * config.head_dim
-        output_dims = (q_dim, kv_dim, kv_dim, *self.indexer_config.fused_projection_dims)
-        if config.has_gate:
-            output_dims = (*output_dims, q_dim)
         return SparseAttention(
             config=self,
             sharding_config=initializer.sharding_config,
-            attention=_init_attention(config, initializer, model_dim, output_dims),
+            attention=self.attention_config.init(
+                initializer, model_dim, fused_projection_dims=self.indexer_config.fused_projection_dims
+            ),
             indexer=self.indexer_config.init(initializer, model_dim),
         )
 
@@ -391,7 +532,7 @@ class SparseAttention(
     TokenMixerBase[SparseAttentionConfig, SparseAttentionStateLayer, Float[Array, "suffix_tokens channels"]],
 ):
     attention: Attention
-    indexer: SparseAttentionIndexer
+    indexer: SparseAttentionIndexer | GatedIndexer
 
     @property
     def model_dim(self) -> int:
@@ -427,7 +568,8 @@ class SparseAttention(
         else:
             suffix_mask = tree_ancestor_mask(attention_parent_indices)
         selection = self.indexer(
-            inputs if indexer_projection is None else indexer_projection,
+            inputs,
+            indexer_projection,
             positional_embeddings,
             state.indexer_cache if state is not None else None,
             suffix_mask,
