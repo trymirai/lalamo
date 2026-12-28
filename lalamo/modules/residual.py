@@ -409,10 +409,7 @@ class WideResidualConnection(
         update, aux = sublayer(inputs, keychain)
         keep = 1 - self.config.max_forget * jax.nn.sigmoid(-self.retention_logits)
         gain = 2 * jax.nn.sigmoid(self.write_logits)
-        kept = einsum(
-            keep, stream.astype(jnp.float32), "streams, batch tokens streams channels -> batch tokens streams channels"
-        )
-        written = einsum(
-            gain, update.astype(jnp.float32), "streams, batch tokens channels -> batch tokens streams channels"
-        )
+        expanded = rearrange(update, "batch tokens channels -> batch tokens 1 channels")
+        kept = stream.astype(jnp.float32) * keep[:, None]
+        written = expanded.astype(jnp.float32) * gain[:, None]
         return (kept + written).astype(stream.dtype), aux

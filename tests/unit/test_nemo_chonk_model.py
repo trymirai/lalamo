@@ -1,21 +1,22 @@
-import json
-from collections.abc import Iterator
 from dataclasses import dataclass, replace
+from functools import partial
 from itertools import accumulate, pairwise
 
+import cattrs
 import jax
 import jax.numpy as jnp
-import pytest
 import torch
-from jaxtyping import Array, Float, Int
+from einops import rearrange
 from torch import Tensor
 from torch.nn import functional
+from transformers.integrations.mxfp4 import convert_moe_packed_tensors
+from transformers.models.qwen3_next.modeling_qwen3_next import causal_conv1d_fn, torch_recurrent_gated_delta_rule
 
 from lalamo.initializer import EmptyInitializer
 from lalamo.model_import.loaders.nemo_chonk import load_nemo_chonk_decoder
 from lalamo.model_import.model_configs import NemoChonkConfig
 from lalamo.module import ForwardPassMode, Keychain
-from lalamo.modules import Decoder, DecoderConfig, DecoderForwardPassConfig
+from lalamo.modules import DecoderConfig, DecoderForwardPassConfig
 from lalamo.utils.sharding import ShardingConfig
 from lalamo.utils.torch_interop import torch_to_jax
 from tests.common import assert_close
@@ -24,13 +25,11 @@ DIM, VOCAB, LATENT, EXPERT_HIDDEN = 40, 96, 32, 64
 HEADS, KEY, VALUE, UPDATES = 2, 8, 4, 3
 EXPERTS, TOP_K, BUDGET = 4, 2, 5
 CHUNKS = (13, 1, 9)
-PREFILL = DecoderForwardPassConfig.for_tracer_tests()
 PARAMS = {
     "dim": DIM,
     "vocab_size": VOCAB,
     "n_layers": 6,
     "hybrid_layer_pattern": "M-M*EM",
-    "layer_naming_convention": "megatron",
     "hidden_dim": 48,
     "n_heads": 4,
     "n_kv_heads": 1,
@@ -40,8 +39,6 @@ PARAMS = {
     "nope": "nope",
     "ffn_type": "squared_relu",
     "squared_relu_tanh_clamp_scale": 16.0,
-    "unemb_logits_in_fp32": True,
-    "converted": {"PackMxfp4RoutedExperts": True},
     "gdp": {
         "n_qk_heads": HEADS,
         "n_v_heads": HEADS,
@@ -72,7 +69,6 @@ PARAMS = {
         "expert_latent_dim": LATENT,
         "expert_latent_rms_norm": True,
         "shortcut_moe_pos1": True,
-        "experts_fake_quant": "mxfp4",
         "renorm_strategy": "NORMALIZED_SIGMOID",
         "use_load_balancing_bias": True,
         "router_bias_space": "score",
@@ -113,35 +109,29 @@ class TorchReference:
         return streams * keep[:, None] + update[:, :, None] * gain[:, None]
 
     def delta(self, path: str, x: Tensor) -> Tensor:
-        batch, tokens, _ = x.shape
-
-        def conv(name: str, channels: int) -> Tensor:
+        def conv(name: str, head_dim: int, updates: int = UPDATES) -> Tensor:
+            channels = HEADS * updates * head_dim
             projected = self.linear(f"{path}.w{name}", x, channels)
             kernel = self.parameter(f"{path}.{name}_conv1d.weight", channels, 4)
-            return functional.silu(
-                functional.conv1d(functional.pad(projected.mT, [3, 0]), kernel[:, None], groups=channels).mT
+            return rearrange(
+                causal_conv1d_fn(projected.mT, kernel, activation="silu"),
+                "batch (heads updates dim) tokens -> batch (tokens updates) heads dim",
+                heads=HEADS,
+                updates=updates,
             )
 
-        def unit(y: Tensor) -> Tensor:
-            return y * (y.square().sum(-1, keepdim=True) + 1e-6).rsqrt()
-
-        q = unit(conv("q", HEADS * KEY).view(batch, tokens, HEADS, KEY))
-        k = unit(conv("k", HEADS * UPDATES * KEY).view(batch, tokens, HEADS, UPDATES, KEY))
-        v = conv("v", HEADS * UPDATES * VALUE).view(batch, tokens, HEADS, UPDATES, VALUE)
-        beta = self.linear(f"{path}.w_beta", x, HEADS * UPDATES).sigmoid().view(batch, tokens, HEADS, UPDATES)
+        q = conv("q", KEY, updates=1).repeat_interleave(UPDATES, dim=1)
+        k = conv("k", KEY)
+        v = conv("v", VALUE)
+        beta = self.linear(f"{path}.w_beta", x, HEADS * UPDATES).sigmoid()
+        beta = rearrange(beta, "batch tokens (heads updates) -> batch (tokens updates) heads", heads=HEADS)
         dt = self.linear(f"{path}.w_decay", x, HEADS) + self.parameter(f"{path}.decay.dt_bias", HEADS)
-        decay = (-self.parameter(f"{path}.decay.A_log", HEADS).exp() * functional.softplus(dt)).exp()
-        state = torch.zeros(batch, HEADS, KEY, VALUE)
-        outputs = []
-        for t in range(tokens):
-            state = state * decay[:, t, :, None, None]
-            for step in range(UPDATES):
-                key = k[:, t, :, step, :, None]
-                error = v[:, t, :, step, None, :] - key.mT @ state
-                state = state + beta[:, t, :, step, None, None] * (key @ error)
-            outputs.append((q[:, t, :, None] @ state).squeeze(-2) / KEY**0.5)
+        decay = torch.zeros_like(beta)
+        decay[:, ::UPDATES] = -self.parameter(f"{path}.decay.A_log", HEADS).exp() * functional.softplus(dt)
+        # The recurrent rule scales normalized queries by 1 / sqrt(KEY).
+        outputs, _ = torch_recurrent_gated_delta_rule(q, k, v, decay, beta, use_qk_l2norm_in_kernel=True)
         gate = functional.silu(self.linear(f"{path}.wo_gate", x, HEADS * VALUE))
-        gated = torch.stack(outputs, dim=1) * gate.view(batch, tokens, HEADS, VALUE)
+        gated = outputs[:, UPDATES - 1 :: UPDATES] * gate.unflatten(-1, (HEADS, VALUE))
         out = functional.rms_norm(gated, [VALUE], eps=1e-5).flatten(2)
         return self.linear(f"{path}.wo", out * self.parameter(f"{path}.o_norm.weight", HEADS * VALUE, offset=1.0), DIM)
 
@@ -169,13 +159,11 @@ class TorchReference:
         return self.linear(f"{path}.wo", out.transpose(1, 2).flatten(2), DIM)
 
     def expert(self, path: str, rows: int, columns: int) -> Tensor:
-        packed = torch.randint(256, (rows, columns // 2), dtype=torch.uint8)
+        packed = torch.randint(256, (rows, columns // 32, 16), dtype=torch.uint8)
         scale = torch.randint(120, 124, (rows, columns // 32), dtype=torch.uint8)
-        self.weights[f"{path}.weight"] = packed
+        self.weights[f"{path}.weight"] = packed.flatten(1)
         self.weights[f"{path}.weight_scale"] = scale
-        lut = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6])
-        codes = torch.stack((packed & 15, packed >> 4), -1).long().view(rows, -1, 32)
-        return (lut[codes] * scale.view(torch.float8_e8m0fnu).float()[..., None]).flatten(1)
+        return convert_moe_packed_tensors(packed[None], scale[None], dtype=torch.float32)[0]
 
     def moe(self, path: str, x: Tensor, shortcut: Tensor) -> Tensor:
         scores = self.linear(f"{path}.gate", shortcut, EXPERTS).sigmoid()
@@ -187,7 +175,7 @@ class TorchReference:
         for i in range(EXPERTS):
             up = self.expert(f"{path}.experts.{i}.w1", EXPERT_HIDDEN, LATENT)
             down = self.expert(f"{path}.experts.{i}.w2", LATENT, EXPERT_HIDDEN)
-            outputs.append(functional.linear(activate(functional.linear(latent, up)), down))
+            outputs.append(activate(latent @ up) @ down)
         selected = torch.stack(outputs, dim=2).gather(2, indices[..., None].expand(-1, -1, -1, LATENT))
         routed = self.rms(f"{path}.routed_expert_norm", (weights[..., None] * selected).sum(2))
         shared = activate(self.linear(f"{path}.shared_experts.w1", x, EXPERT_HIDDEN))
@@ -216,89 +204,55 @@ class TorchReference:
         return self.linear("output", self.rms("norm", self.read("wide_residual_readout", streams)), VOCAB)
 
 
-@dataclass(frozen=True)
-class DecoderCase:
-    decoder: Decoder
-    ids: Int[Array, "batch tokens"]
-    positions: Int[Array, "batch tokens"]
-    keychain: Keychain
-    reference: Float[Array, "batch tokens vocab"]
-    prefill: Float[Array, "batch tokens vocab"]
-
-
-@pytest.fixture(scope="module")
-def model(tmp_path_factory: pytest.TempPathFactory) -> Iterator[DecoderCase]:
-    path = tmp_path_factory.mktemp("nemo_chonk") / "params.json"
-    path.write_text(json.dumps(PARAMS))
-    config = NemoChonkConfig.from_json(path)
-    decoder_config = config.to_decoder_config({})
+def test_nemo_chonk_decoder() -> None:
+    decoder_config = cattrs.structure(PARAMS, NemoChonkConfig).to_decoder_config({})
     assert DecoderConfig.from_json(decoder_config.to_json()) == decoder_config
     # With this seed no indexer scores tie at zero, where the choice of blocks is arbitrary.
     torch.manual_seed(1)
-    tokens = torch.randint(VOCAB, (2, sum(CHUNKS)))
+    token_ids = torch.randint(VOCAB, (2, sum(CHUNKS)))
     reference = TorchReference({})
-    logits = torch_to_jax(reference.logits(tokens))
+    logits = torch_to_jax(reference.logits(token_ids))
     decoder = decoder_config.init(EmptyInitializer(None, ShardingConfig.replicated(jax.devices("cpu")[:1])))
     weights = {name: torch_to_jax(weight) for name, weight in reference.weights.items()}
-    decoder = load_nemo_chonk_decoder(decoder, weights, config.block_indices)
-    ids = torch_to_jax(tokens.int())
-    positions = jnp.broadcast_to(jnp.arange(ids.shape[1]), ids.shape)
+    decoder = load_nemo_chonk_decoder(decoder, weights)
+    ids = torch_to_jax(token_ids.int())
+    batch, tokens = ids.shape
+    positions = jnp.broadcast_to(jnp.arange(tokens), ids.shape)
     keychain = Keychain.init(0, sharding_config=decoder.sharding_config)
+    config = DecoderForwardPassConfig.for_tracer_tests()
+    forward = partial(decoder, forward_pass_config=config, keychain=keychain)
     with jax.set_mesh(decoder.sharding_config.mesh):
-        prefill = decoder(ids, positions, forward_pass_config=PREFILL, keychain=keychain)
-        yield DecoderCase(decoder, ids, positions, keychain, logits, prefill.logits)
+        prefill = forward(ids, positions).logits
+        empty_state = decoder.init_static_state(batch, tokens, jnp.float32)
+        assert_close(result=prefill, reference=logits, atol=1e-5, rtol=1e-4)
 
+        transformer = config.transformer_forward_pass_config
+        mlp = replace(transformer.mlp_forward_pass_config, mode=ForwardPassMode.SINGLE_TOKEN)
+        decode = replace(config, transformer_forward_pass_config=replace(transformer, mlp_forward_pass_config=mlp))
+        state = empty_state
+        chunks = []
+        for start, end in pairwise(accumulate(CHUNKS, initial=0)):
+            result = forward(
+                ids[:, start:end],
+                positions[:, start:end],
+                state=state,
+                return_updated_state=True,
+                forward_pass_config=decode if end - start == 1 else config,
+            )
+            state = result.updated_state
+            chunks.append(result.logits)
+        assert_close(result=jnp.concatenate(chunks, axis=1), reference=prefill, atol=1e-5, rtol=1e-4)
 
-def test_decoder_matches_torch(model: DecoderCase) -> None:
-    assert_close(result=model.prefill, reference=model.reference, atol=1e-5, rtol=1e-4)
-
-
-def test_chunked_decoding_matches_prefill(model: DecoderCase) -> None:
-    transformer = PREFILL.transformer_forward_pass_config
-    decode = replace(
-        PREFILL,
-        transformer_forward_pass_config=replace(
-            transformer,
-            mlp_forward_pass_config=replace(transformer.mlp_forward_pass_config, mode=ForwardPassMode.SINGLE_TOKEN),
-        ),
-    )
-    batch, tokens = model.ids.shape
-    state = model.decoder.init_static_state(batch, tokens, jnp.float32)
-    chunks = []
-    for start, end in pairwise(accumulate(CHUNKS, initial=0)):
-        result = model.decoder(
-            model.ids[:, start:end],
-            model.positions[:, start:end],
-            state=state,
+        rows = jnp.arange(batch)
+        lengths = jnp.array([tokens - 1, BUDGET - 1])
+        padded = forward(
+            ids[:, :-1],
+            positions[:, :-1],
+            state=empty_state,
             return_updated_state=True,
-            forward_pass_config=decode if end - start == 1 else PREFILL,
-            keychain=model.keychain,
+            lengths_without_padding=lengths,
+            return_suffix_tokens=1,
         )
-        state = result.updated_state
-        chunks.append(result.logits)
-    assert_close(result=jnp.concatenate(chunks, axis=1), reference=model.prefill, atol=1e-5, rtol=1e-4)
-
-
-def test_padded_prefill_continues_from_real_tokens(model: DecoderCase) -> None:
-    batch, tokens = model.ids.shape
-    rows = jnp.arange(batch)
-    lengths = jnp.array([tokens - 1, BUDGET - 1])
-    padded = model.decoder(
-        model.ids[:, :-1],
-        model.positions[:, :-1],
-        state=model.decoder.init_static_state(batch, tokens, jnp.float32),
-        return_updated_state=True,
-        lengths_without_padding=lengths,
-        return_suffix_tokens=1,
-        forward_pass_config=PREFILL,
-        keychain=model.keychain,
-    )
-    assert_close(result=padded.logits[:, 0], reference=model.prefill[rows, lengths - 1], atol=1e-5, rtol=1e-4)
-    continued = model.decoder(
-        model.ids[rows, lengths][:, None],
-        lengths[:, None],
-        state=padded.updated_state,
-        forward_pass_config=PREFILL,
-        keychain=model.keychain,
-    )
-    assert_close(result=continued.logits[:, 0], reference=model.prefill[rows, lengths], atol=1e-5, rtol=1e-4)
+        assert_close(result=padded.logits[:, 0], reference=prefill[rows, lengths - 1], atol=1e-5, rtol=1e-4)
+        continued = forward(ids[rows, lengths][:, None], lengths[:, None], state=padded.updated_state)
+        assert_close(result=continued.logits[:, 0], reference=prefill[rows, lengths], atol=1e-5, rtol=1e-4)

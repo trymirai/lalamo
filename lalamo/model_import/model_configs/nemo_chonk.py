@@ -44,7 +44,7 @@ BLOCK_PATTERN = r"([M*])([E-]?)"
 @dataclass(frozen=True)
 class DecayConfig:
     activation: Literal["softplus"]
-    lower_bound: None
+    lower_bound: Literal[None]  # noqa: PYI061 - cattrs skips validation for bare None.
 
 
 @dataclass(frozen=True)
@@ -82,7 +82,6 @@ class MoEConfig:
     expert_latent_dim: int
     expert_latent_rms_norm: Literal[True]
     shortcut_moe_pos1: Literal[True]
-    experts_fake_quant: Literal["mxfp4"]
     renorm_strategy: Literal["NORMALIZED_SIGMOID"]
     use_load_balancing_bias: Literal[True]
     router_bias_space: Literal["score"]
@@ -102,13 +101,8 @@ class ResidualStreamsConfig:
 
 @dataclass(frozen=True)
 class ResidualConfig:
-    residual_discount: None
+    residual_discount: Literal[None]  # noqa: PYI061 - cattrs skips validation for bare None.
     wide_residual: ResidualStreamsConfig
-
-
-@dataclass(frozen=True)
-class ConversionConfig:
-    PackMxfp4RoutedExperts: Literal[True]
 
 
 @dataclass(frozen=True)
@@ -126,13 +120,10 @@ class NemoChonkConfig(ForeignLMConfig):
     dsa: IndexerConfig
     moe: MoEConfig
     hybrid_layer_pattern: str
-    layer_naming_convention: Literal["megatron"]
     ffn_type: Literal["squared_relu"]
     squared_relu_tanh_clamp_scale: float
-    unemb_logits_in_fp32: Literal[True]
     gdp: GatedDeltaProductConfig
     residual: ResidualConfig
-    converted: ConversionConfig
 
     def __post_init__(self) -> None:
         if self.n_layers != len(self.hybrid_layer_pattern):
@@ -143,14 +134,6 @@ class NemoChonkConfig(ForeignLMConfig):
     @property
     def eos_token_ids(self) -> list[int]:
         return [2]
-
-    @property
-    def block_indices(self) -> tuple[tuple[int, int], ...]:
-        # A dense MLP has a checkpoint index of its own, routed experts share the index of their mixer.
-        return tuple(
-            (block.start(), block.start(2) if block[2] == "-" else block.start())
-            for block in re.finditer(BLOCK_PATTERN, self.hybrid_layer_pattern)
-        )
 
     def to_decoder_config(self, metadata_dict: Mapping[str, str]) -> DecoderConfig:  # noqa: ARG002
         linear = LinearConfig()
@@ -227,17 +210,15 @@ class NemoChonkConfig(ForeignLMConfig):
             ),
         )
         mixers = {"M": delta, "*": sparse}
-        layers = []
-        for mixer_kind, mlp_kind in re.findall(BLOCK_PATTERN, self.hybrid_layer_pattern):
-            has_experts = mlp_kind == "E"
-            layers.append(
-                TransformerLayerConfig(
-                    mixer=SublayerConfig.pre_norm(norm, mixers[mixer_kind]),
-                    mlp=SublayerConfig.pre_norm(norm, dense) if mlp_kind else None,
-                    hidden_dim=self.moe.expert_hidden_dim if has_experts else None,
-                    pre_mixer_mlp_config=PreMixerMLPConfig(norm, moe) if has_experts else None,
-                )
+        layers = tuple(
+            TransformerLayerConfig(
+                mixer=SublayerConfig.pre_norm(norm, mixers[mixer_kind]),
+                mlp=SublayerConfig.pre_norm(norm, dense) if mlp_kind else None,
+                hidden_dim=self.moe.expert_hidden_dim if mlp_kind == "E" else None,
+                pre_mixer_mlp_config=PreMixerMLPConfig(norm, moe) if mlp_kind == "E" else None,
             )
+            for mixer_kind, mlp_kind in re.findall(BLOCK_PATTERN, self.hybrid_layer_pattern)
+        )
         wide = self.residual.wide_residual
         return DecoderConfig(
             embedding_config=UntiedEmbeddingConfig(input_scale=None, logit_soft_cap=None),
@@ -245,7 +226,7 @@ class NemoChonkConfig(ForeignLMConfig):
                 residual_config=WideResidualConfig(
                     stream_count=wide.num_residuals, max_forget=wide.retention.max_forget
                 ),
-                layer_configs=tuple(layers),
+                layer_configs=layers,
                 output_norm_config=norm,
                 model_dim=self.dim,
                 hidden_dim=self.hidden_dim,
@@ -261,5 +242,5 @@ class NemoChonkConfig(ForeignLMConfig):
         implementation: CompressionImplementation = CompressionImplementation.INFERENCE,  # noqa: ARG002
     ) -> Model:
         assert isinstance(model, LanguageModel)
-        decoder = load_nemo_chonk_decoder(model.decoder, weights_dict, self.block_indices)
+        decoder = load_nemo_chonk_decoder(model.decoder, weights_dict)
         return eqx.tree_at(lambda m: m.decoder, model, decoder)
