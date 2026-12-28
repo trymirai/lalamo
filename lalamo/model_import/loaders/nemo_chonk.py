@@ -48,7 +48,12 @@ def load_nemo_chonk_attention(
         module,
         attention=replace(
             attention,
-            qkvg_projection=load_linear(attention.qkvg_projection, weights_dict, path, ["wq", "wk", "wv"]),
+            qkvg_projection=load_linear(
+                attention.qkvg_projection,
+                weights_dict,
+                path,
+                ["wq", "wk", "wv", "indexer.wk", "indexer.weights_proj"],
+            ),
             out_projection=load_linear(attention.out_projection, weights_dict, path / "wo"),
         ),
         indexer=replace(
@@ -59,7 +64,6 @@ def load_nemo_chonk_attention(
                 biases=weights_dict[indexer_path / "q_input_norm.bias"],
             ),
             query_projection=load_linear(indexer.query_projection, weights_dict, indexer_path / "wq_b"),
-            key_projection=load_linear(indexer.key_projection, weights_dict, indexer_path, ["wk", "weights_proj"]),
             key_norm=replace(
                 indexer.key_norm,
                 scales=weights_dict[indexer_path / "k_norm.weight"],
