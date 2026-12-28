@@ -50,7 +50,7 @@ def _update_linear(module: Linear, weights: WeightMatrix, biases: Array | None) 
     return eqx.tree_at(lambda m: (m.weights, m.biases), module, (weights, biases))
 
 
-def _load_mxfp4_matrix(
+def load_mxfp4_matrix(
     template: WeightMatrix,
     blocks: Array,
     scales: Array,
@@ -568,7 +568,7 @@ def load_moe(
         gate_up_blocks = weights_dict[experts_path / "gate_up_proj_blocks"]
         gate_up_scales = weights_dict[experts_path / "gate_up_proj_scales"]
         gate_up_blocks, gate_up_scales = _stack_gpt_oss_gate_up(gate_up_blocks, gate_up_scales)
-        gate_up_weights = _load_mxfp4_matrix(
+        gate_up_weights = load_mxfp4_matrix(
             module.routed_experts.up_projection.weights,
             gate_up_blocks,
             gate_up_scales,
@@ -593,7 +593,7 @@ def load_moe(
         )
 
         down_blocks = weights_dict[experts_path / "down_proj_blocks"]
-        down_weights = _load_mxfp4_matrix(
+        down_weights = load_mxfp4_matrix(
             module.routed_experts.down_projection.weights,
             down_blocks,
             weights_dict[experts_path / "down_proj_scales"],
@@ -803,7 +803,7 @@ def load_sparse_attention(
 ) -> SparseAttention:
     attention = load_attention(module.attention, weights_dict, path, implementation=implementation)
     indexer_path = path / "indexer"
-    indexer_query_norm = load_rmsnorm(module.indexer.query_norm, weights_dict, indexer_path / "q_layernorm")
+    indexer_query_norm = load_optional_rmsnorm(module.indexer.query_norm, weights_dict, indexer_path / "q_layernorm")
     indexer_key_norm = load_rmsnorm(module.indexer.key_norm, weights_dict, indexer_path / "k_layernorm")
     return load_as_at(
         lambda m: (m.attention, m.indexer.query_norm, m.indexer.key_norm),
@@ -1214,19 +1214,18 @@ def load_transformer_layer(
     else:
         mixer = mixer_body
 
+    assert module.mlp is not None
     if module.mixer.post_norm is not None:
         post_attention_norm = load_rmsnorm(
             module.mixer.post_norm, weights_dict, mixer_path / "post_attention_layernorm"
         )
-        pre_mlp_norm = load_optional_rmsnorm(
-            module.required_mlp.pre_norm, weights_dict, mlp_path / "pre_feedforward_layernorm"
-        )
+        pre_mlp_norm = load_optional_rmsnorm(module.mlp.pre_norm, weights_dict, mlp_path / "pre_feedforward_layernorm")
     else:
         post_attention_norm = None
-        pre_mlp_norm = load_optional_rmsnorm(module.required_mlp.pre_norm, weights_dict, mlp_path / pre_mlp_norm_key)
+        pre_mlp_norm = load_optional_rmsnorm(module.mlp.pre_norm, weights_dict, mlp_path / pre_mlp_norm_key)
 
     mlp = load_mlp(
-        module.required_mlp.body,
+        module.mlp.body,
         weights_dict,
         mlp_path / mlp_key,
         up_proj_key,
@@ -1235,27 +1234,21 @@ def load_transformer_layer(
         implementation=implementation,
     )
 
-    post_mlp_norm = load_optional_rmsnorm(
-        module.required_mlp.post_norm, weights_dict, mlp_path / "post_feedforward_layernorm"
-    )
+    post_mlp_norm = load_optional_rmsnorm(module.mlp.post_norm, weights_dict, mlp_path / "post_feedforward_layernorm")
 
     return load_as_at(
         lambda m: (
             m.mixer.pre_norm,
             m.mixer.body,
             m.mixer.post_norm,
-            m.required_mlp.pre_norm,
-            m.required_mlp.body,
-            m.required_mlp.post_norm,
+            m.mlp,
         ),
         module,
         (
             pre_attention_norm,
             mixer,
             post_attention_norm,
-            pre_mlp_norm,
-            mlp,
-            post_mlp_norm,
+            replace(module.mlp, pre_norm=pre_mlp_norm, body=mlp, post_norm=post_mlp_norm),
         ),
     )
 
@@ -1520,8 +1513,15 @@ def load_layer_stream_parts(
     *,
     implementation: CompressionImplementation = CompressionImplementation.INFERENCE,
 ) -> TransformerLayer:
+    assert module.mlp is not None
+    mlp_connection = load_residual_connection(
+        module.mlp.connection,
+        weights_dict,
+        mlp_path / layout.mlp_connection_key,
+        implementation=implementation,
+    )
     return load_as_at(
-        lambda m: (m.prologue, m.mixer.connection, m.required_mlp.connection, m.epilogue),
+        lambda m: (m.prologue, m.mixer.connection, m.mlp, m.epilogue),
         module,
         (
             tuple(
@@ -1534,12 +1534,7 @@ def load_layer_stream_parts(
                 mixer_path / layout.mixer_connection_key,
                 implementation=implementation,
             ),
-            load_residual_connection(
-                module.required_mlp.connection,
-                weights_dict,
-                mlp_path / layout.mlp_connection_key,
-                implementation=implementation,
-            ),
+            replace(module.mlp, connection=mlp_connection),
             tuple(
                 load_stream_op(op, weights_dict, mlp_path, layout.stream_op_key, implementation=implementation)
                 for op in module.epilogue
@@ -1692,38 +1687,30 @@ def load_huggingface_classifier(
     ) -> TransformerLayer:
         pre_attention_norm = load_optional_rmsnorm(module.mixer.pre_norm, weights_dict, path / "attn_norm")
 
-        assert isinstance(module.mixer.body, Attention)
+        assert isinstance(module.mixer.body, Attention) and module.mlp is not None
         attention = load_attention_local(module.mixer.body, weights_dict, path / "attn")
         if module.mixer.post_norm is not None:
             post_attention_norm = load_rmsnorm(module.mixer.post_norm, weights_dict, path / "post_attention_layernorm")
-            pre_mlp_norm = load_optional_rmsnorm(
-                module.required_mlp.pre_norm, weights_dict, path / "pre_feedforward_layernorm"
-            )
+            pre_mlp_norm = load_optional_rmsnorm(module.mlp.pre_norm, weights_dict, path / "pre_feedforward_layernorm")
         else:
             post_attention_norm = None
-            pre_mlp_norm = load_optional_rmsnorm(module.required_mlp.pre_norm, weights_dict, path / "mlp_norm")
+            pre_mlp_norm = load_optional_rmsnorm(module.mlp.pre_norm, weights_dict, path / "mlp_norm")
 
-        mlp = load_mlp_local(module.required_mlp.body, weights_dict, path / "mlp")
-        post_mlp_norm = load_optional_rmsnorm(
-            module.required_mlp.post_norm, weights_dict, path / "post_feedforward_layernorm"
-        )
+        mlp = load_mlp_local(module.mlp.body, weights_dict, path / "mlp")
+        post_mlp_norm = load_optional_rmsnorm(module.mlp.post_norm, weights_dict, path / "post_feedforward_layernorm")
         return load_as_at(
             lambda m: (
                 m.mixer.pre_norm,
                 m.mixer.body,
                 m.mixer.post_norm,
-                m.required_mlp.pre_norm,
-                m.required_mlp.body,
-                m.required_mlp.post_norm,
+                m.mlp,
             ),
             module,
             (
                 pre_attention_norm,
                 attention,
                 post_attention_norm,
-                pre_mlp_norm,
-                mlp,
-                post_mlp_norm,
+                replace(module.mlp, pre_norm=pre_mlp_norm, body=mlp, post_norm=post_mlp_norm),
             ),
         )
 

@@ -122,14 +122,6 @@ class DeltaNet(TokenMixerBase[DeltaNetConfig, SSMStateLayer, Float[Array, "suffi
         return self.config.value_head_dim
 
     @property
-    def key_dim(self) -> int:
-        return self.num_groups * self.head_dim
-
-    @property
-    def value_dim(self) -> int:
-        return self.num_heads * self.value_head_dim
-
-    @property
     def conv_dim(self) -> int:
         return self.conv.input_dim
 

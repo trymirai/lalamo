@@ -1,5 +1,6 @@
 from collections.abc import Mapping
 from dataclasses import replace
+from functools import partial
 from typing import Literal
 
 import jax.numpy as jnp
@@ -12,92 +13,105 @@ from lalamo.modules.linear import Linear
 from lalamo.modules.mlp import DenseMLP, MixtureOfExperts
 from lalamo.modules.residual import ResidualHeadBase, WideResidualConnection, WideResidualHead
 from lalamo.modules.token_mixers.deltanet import DeltaNet
-from lalamo.modules.token_mixers.sparse_attention import SparseAttention, WeightedSparseAttentionIndexer
+from lalamo.modules.token_mixers.sparse_attention import SparseAttention
 from lalamo.modules.transformer_layer import Sublayer, TransformerLayer
 from lalamo.utils.parameter_path import ParameterPath
 from lalamo.utils.surgery import load_as_at
+from lalamo.weight_matrix import CompressionImplementation
 
-from .common import load_linear_matrix
-from .huggingface import load_linear, load_rmsnorm, load_untied_embedding
-from .utils import decode_mxfp4
+from .huggingface import load_linear, load_mxfp4_matrix, load_rmsnorm, load_untied_embedding
+from .vision import load_layer_norm
 
 __all__ = ["load_nemo_chonk_decoder"]
 
 
-def load_nemo_chonk_delta_net(module: DeltaNet, weights_dict: Mapping[str, Array], path: ParameterPath) -> DeltaNet:
+def load_nemo_chonk_delta_net(
+    module: DeltaNet,
+    weights_dict: Mapping[str, Array],
+    path: ParameterPath,
+    *,
+    implementation: CompressionImplementation,
+) -> DeltaNet:
+    linear = partial(load_linear, implementation=implementation)
     conv_weights = jnp.concatenate([weights_dict[path / f"{name}_conv1d.weight"] for name in "qkv"])
     scales = weights_dict[path / "o_norm.weight"].reshape(module.num_heads, module.value_head_dim)
     return replace(
         module,
-        in_proj=load_linear(module.in_proj, weights_dict, path, ["wq", "wk", "wv", "wo_gate", "w_beta", "w_decay"]),
+        in_proj=linear(module.in_proj, weights_dict, path, ["wq", "wk", "wv", "wo_gate", "w_beta", "w_decay"]),
         conv=replace(module.conv, weights=conv_weights),
         dt_bias=weights_dict[path / "decay.dt_bias"],
         a_log=weights_dict[path / "decay.A_log"],
         norm=replace(module.norm, scales=scales),
-        out_proj=load_linear(module.out_proj, weights_dict, path / "wo"),
+        out_proj=linear(module.out_proj, weights_dict, path / "wo"),
     )
 
 
 def load_nemo_chonk_attention(
-    module: SparseAttention, weights_dict: Mapping[str, Array], path: ParameterPath
+    module: SparseAttention,
+    weights_dict: Mapping[str, Array],
+    path: ParameterPath,
+    *,
+    implementation: CompressionImplementation,
 ) -> SparseAttention:
+    linear = partial(load_linear, implementation=implementation)
     attention, indexer = module.attention, module.indexer
-    assert isinstance(indexer, WeightedSparseAttentionIndexer)
+    query_projection = indexer.query_projection
+    assert query_projection is not None
     indexer_path = path / "indexer"
     return replace(
         module,
         attention=replace(
             attention,
-            qkvg_projection=load_linear(
+            qkvg_projection=linear(
                 attention.qkvg_projection,
                 weights_dict,
                 path,
                 ["wq", "wk", "wv", "indexer.wk", "indexer.weights_proj"],
             ),
-            out_projection=load_linear(attention.out_projection, weights_dict, path / "wo"),
+            out_projection=linear(attention.out_projection, weights_dict, path / "wo"),
         ),
         indexer=replace(
             indexer,
-            query_norm=replace(
-                indexer.query_norm,
-                scales=weights_dict[indexer_path / "q_input_norm.weight"],
-                biases=weights_dict[indexer_path / "q_input_norm.bias"],
+            query_projection=replace(
+                query_projection,
+                norm=load_layer_norm(query_projection.norm, weights_dict, indexer_path / "q_input_norm"),
+                linear=linear(query_projection.linear, weights_dict, indexer_path / "wq_b"),
             ),
-            query_projection=load_linear(indexer.query_projection, weights_dict, indexer_path / "wq_b"),
-            key_norm=replace(
-                indexer.key_norm,
-                scales=weights_dict[indexer_path / "k_norm.weight"],
-                biases=weights_dict[indexer_path / "k_norm.bias"],
-            ),
+            key_norm=load_layer_norm(indexer.key_norm, weights_dict, indexer_path / "k_norm"),
         ),
     )
 
 
 def load_nemo_chonk_moe(
-    module: MixtureOfExperts, weights_dict: Mapping[str, Array], path: ParameterPath
+    module: MixtureOfExperts,
+    weights_dict: Mapping[str, Array],
+    path: ParameterPath,
+    *,
+    implementation: CompressionImplementation,
 ) -> MixtureOfExperts:
+    linear = partial(load_linear, implementation=implementation)
     latent = module.latent_projection
     assert latent is not None
 
     def load_experts(projection: Linear, name: str) -> Linear:
-        def unpack(expert: int) -> Array:
-            prefix = path / "experts" / expert / name
-            scales = weights_dict[prefix / "weight_scale"].view(jnp.uint8)
-            blocks = weights_dict[prefix / "weight"].reshape(*scales.shape, -1)
-            return decode_mxfp4(blocks, scales, dtype=jnp.bfloat16, flatten=True)
-
-        return load_linear_matrix(projection, jnp.stack([unpack(i) for i in range(module.config.num_routed_experts)]))
+        expert_paths = [path / "experts" / expert / name for expert in range(module.config.num_routed_experts)]
+        scales = jnp.stack([weights_dict[expert_path / "weight_scale"] for expert_path in expert_paths])
+        blocks = jnp.stack([weights_dict[expert_path / "weight"] for expert_path in expert_paths])
+        weights = load_mxfp4_matrix(
+            projection.weights, blocks.reshape(*scales.shape, -1), scales, implementation=implementation
+        )
+        return replace(projection, weights=weights)
 
     experts = module.routed_experts
     return replace(
         module,
-        router=load_linear(module.router, weights_dict, path / "gate"),
+        router=linear(module.router, weights_dict, path / "gate"),
         expert_bias=weights_dict[path / "router_biases"],
         latent_projection=replace(
             latent,
-            down_projection=load_linear(latent.down_projection, weights_dict, path / "routed_expert_down_proj"),
+            down_projection=linear(latent.down_projection, weights_dict, path / "routed_expert_down_proj"),
             norm=load_rmsnorm(latent.norm, weights_dict, path / "routed_expert_norm"),
-            up_projection=load_linear(latent.up_projection, weights_dict, path / "routed_expert_up_proj"),
+            up_projection=linear(latent.up_projection, weights_dict, path / "routed_expert_up_proj"),
         ),
         routed_experts=replace(
             experts,
@@ -137,13 +151,24 @@ def load_nemo_chonk_sublayer(
     )
 
 
-def load_nemo_chonk_layer(layer: TransformerLayer, weights_dict: Mapping[str, Array], index: int) -> TransformerLayer:
+def load_nemo_chonk_layer(
+    layer: TransformerLayer,
+    weights_dict: Mapping[str, Array],
+    index: int,
+    *,
+    implementation: CompressionImplementation,
+) -> TransformerLayer:
+    linear = partial(load_linear, implementation=implementation)
     mixer_path = ParameterPath("layers") / index
     match layer.mixer.body:
         case DeltaNet() as delta_net:
-            mixer_body = load_nemo_chonk_delta_net(delta_net, weights_dict, mixer_path / "attention")
+            mixer_body = load_nemo_chonk_delta_net(
+                delta_net, weights_dict, mixer_path / "attention", implementation=implementation
+            )
         case SparseAttention() as attention:
-            mixer_body = load_nemo_chonk_attention(attention, weights_dict, mixer_path / "attention")
+            mixer_body = load_nemo_chonk_attention(
+                attention, weights_dict, mixer_path / "attention", implementation=implementation
+            )
         case _:
             raise TypeError(f"Unexpected mixer {type(layer.mixer.body).__name__}.")
     mixer = load_nemo_chonk_sublayer(layer.mixer, mixer_body, weights_dict, mixer_path, "attention")
@@ -166,18 +191,23 @@ def load_nemo_chonk_layer(layer: TransformerLayer, weights_dict: Mapping[str, Ar
                 pre_mixer_mlp.residual_head, weights_dict, mlp_path / "shortcut_moe_reader"
             ),
             norm=load_rmsnorm(pre_mixer_mlp.norm, weights_dict, mlp_path / "shortcut_moe_pre_norm"),
-            body=load_nemo_chonk_moe(pre_mixer_mlp.body, weights_dict, mlp_path),
+            body=load_nemo_chonk_moe(pre_mixer_mlp.body, weights_dict, mlp_path, implementation=implementation),
         )
     mlp_body = replace(
         dense,
-        up_projection=load_linear(dense.up_projection, weights_dict, dense_path / "w1"),
-        down_projection=load_linear(dense.down_projection, weights_dict, dense_path / "w2"),
+        up_projection=linear(dense.up_projection, weights_dict, dense_path / "w1"),
+        down_projection=linear(dense.down_projection, weights_dict, dense_path / "w2"),
     )
     mlp = load_nemo_chonk_sublayer(layer.mlp, mlp_body, weights_dict, mlp_path, "ffn")
     return replace(layer, mixer=mixer, mlp=mlp, pre_mixer_mlp=pre_mixer_mlp)
 
 
-def load_nemo_chonk_decoder(decoder: Decoder, weights_dict: Mapping[str, Array]) -> Decoder:
+def load_nemo_chonk_decoder(
+    decoder: Decoder,
+    weights_dict: Mapping[str, Array],
+    *,
+    implementation: CompressionImplementation = CompressionImplementation.INFERENCE,
+) -> Decoder:
     transformer = decoder.transformer
     assert isinstance(decoder.embedding, UntiedEmbedding)
     assert transformer.output_norm is not None
@@ -185,14 +215,18 @@ def load_nemo_chonk_decoder(decoder: Decoder, weights_dict: Mapping[str, Array])
     index = 0
     for layer in transformer.layers:
         # Both MLP kinds count towards the next index, but routed experts share their mixer's prefix.
-        layers.append(load_nemo_chonk_layer(layer, weights_dict, index))
+        layers.append(load_nemo_chonk_layer(layer, weights_dict, index, implementation=implementation))
         index += 1 if layer.mlp is None else 2
     return load_as_at(
         lambda m: (m.embedding, m.transformer.layers, m.transformer.residual_head, m.transformer.output_norm),
         decoder,
         (
             load_untied_embedding(
-                decoder.embedding, weights_dict, ParameterPath("tok_embeddings"), ParameterPath("output")
+                decoder.embedding,
+                weights_dict,
+                ParameterPath("tok_embeddings"),
+                ParameterPath("output"),
+                implementation=implementation,
             ),
             tuple(layers),
             load_wide_residual_head(transformer.residual_head, weights_dict, ParameterPath("wide_residual_readout")),

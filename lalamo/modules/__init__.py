@@ -129,6 +129,8 @@ from .token_mixers import (
     AttentionConfig,
     DeltaNet,
     DeltaNetConfig,
+    IndexerQueryProjection,
+    IndexerQueryProjectionConfig,
     KeyValueConvConfig,
     L2ClipConfig,
     LogScalingConfig,
@@ -146,8 +148,6 @@ from .token_mixers import (
     SparseAttentionIndexerConfig,
     SparseAttentionStateLayer,
     StackedProjectionConfig,
-    WeightedSparseAttentionIndexer,
-    WeightedSparseAttentionIndexerConfig,
 )
 from .token_mixers.indexer_cache import DynamicIndexerCacheLayer, IndexerCacheLayer, StaticIndexerCacheLayer
 from .token_mixers.kv_cache import (
@@ -222,6 +222,8 @@ __all__ = [
     "GatedStreamReader",
     "Identity",
     "IndexerCacheLayer",
+    "IndexerQueryProjection",
+    "IndexerQueryProjectionConfig",
     "KVCacheLayer",
     "KeyValueConvConfig",
     "KeyValueConvState",
@@ -325,8 +327,6 @@ __all__ = [
     "WeaverBlock",
     "WeaverConfig",
     "WeaverPrefix",
-    "WeightedSparseAttentionIndexer",
-    "WeightedSparseAttentionIndexerConfig",
     "WideResidualConfig",
     "WideResidualConnection",
     "WideResidualHead",

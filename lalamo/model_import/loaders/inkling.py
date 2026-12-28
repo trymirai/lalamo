@@ -1,5 +1,6 @@
 import math
 from collections.abc import Mapping
+from dataclasses import replace
 
 import jax.numpy as jnp
 from einops import rearrange
@@ -23,7 +24,7 @@ from lalamo.modules.transformer_layer import TransformerLayer
 from lalamo.utils.parameter_path import ParameterPath
 from lalamo.utils.surgery import load_as_at
 
-from .common import load_linear_matrix
+from .common import load_full_precision
 from .huggingface import load_untied_embedding
 from .utils import dequantize_experts
 
@@ -32,6 +33,10 @@ __all__ = ["load_inkling2_loop_decoder", "load_message_gates"]
 
 def f32(weights_dict: Mapping[str, Array], path: ParameterPath) -> Float[Array, "..."]:
     return weights_dict[path].astype(jnp.float32)
+
+
+def load_linear_matrix(module: Linear, matrix: Array) -> Linear:
+    return load_as_at(lambda linear: (linear.weights,), module, (load_full_precision(module.weights, matrix),))
 
 
 def stack_parts(module: Linear, parts: tuple[Float[Array, "_ inputs"], ...]) -> Linear:
@@ -245,14 +250,16 @@ def load_inkling_layer(
     layer_path = model_path / "layers" / layer_index
     queries_path = model_path / "attn_res"
     mixer_connection = layer.mixer.connection
-    mlp_connection = layer.required_mlp.connection
+    mlp_layer = layer.mlp
+    assert mlp_layer is not None
+    mlp_connection = mlp_layer.connection
     attention = layer.mixer.body
-    moe = layer.required_mlp.body
+    moe = mlp_layer.body
     if not isinstance(mixer_connection, BlockAttnResQKVConnection) or not isinstance(attention, Attention):
         raise TypeError(f"Layer {layer_index} is not an Inkling attention sublayer.")
     if not isinstance(mlp_connection, BlockAttnResConnection) or not isinstance(moe, MixtureOfExperts):
         raise TypeError(f"Layer {layer_index} is not an Inkling mixture-of-experts sublayer.")
-    if layer.mixer.output_conv is None or layer.required_mlp.output_conv is None:
+    if layer.mixer.output_conv is None or mlp_layer.output_conv is None:
         raise TypeError(f"Layer {layer_index} lacks the Inkling output convolutions.")
     query_scale = attention.model_dim**-0.5
 
@@ -288,14 +295,17 @@ def load_inkling_layer(
         if mixer_connection.scaled_queries is not None
         else None
     )
+    loaded_mlp_connection = load_as_at(
+        lambda connection: (connection.scaled_query, connection.message_gates),
+        mlp_connection,
+        (f32(weights_dict, queries_path / "mlp_queries" / layer_index) * query_scale, mlp_gates),
+    )
     return load_as_at(
         lambda module: (
             module.mixer.connection,
             module.mixer.body,
             module.mixer.output_conv,
-            module.required_mlp.connection,
-            module.required_mlp.body,
-            module.required_mlp.output_conv,
+            module.mlp,
         ),
         layer,
         (
@@ -306,13 +316,14 @@ def load_inkling_layer(
             ),
             load_inkling_attention(attention, weights_dict, layer_path),
             fold_static_conv(layer.mixer.output_conv, f32(weights_dict, layer_path / "attn_sconv" / "weight")),
-            load_as_at(
-                lambda connection: (connection.scaled_query, connection.message_gates),
-                mlp_connection,
-                (f32(weights_dict, queries_path / "mlp_queries" / layer_index) * query_scale, mlp_gates),
+            replace(
+                mlp_layer,
+                connection=loaded_mlp_connection,
+                body=load_inkling_moe(moe, weights_dict, layer_path),
+                output_conv=fold_static_conv(
+                    mlp_layer.output_conv, f32(weights_dict, layer_path / "mlp_sconv" / "weight")
+                ),
             ),
-            load_inkling_moe(moe, weights_dict, layer_path),
-            fold_static_conv(layer.required_mlp.output_conv, f32(weights_dict, layer_path / "mlp_sconv" / "weight")),
         ),
     )
 

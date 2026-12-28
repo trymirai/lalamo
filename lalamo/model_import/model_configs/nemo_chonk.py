@@ -26,8 +26,9 @@ from lalamo.modules.token_mixers.attention import AttentionConfig
 from lalamo.modules.token_mixers.convolutions import SeparableCausalConvConfig
 from lalamo.modules.token_mixers.deltanet import DeltaNetConfig
 from lalamo.modules.token_mixers.sparse_attention import (
+    IndexerQueryProjectionConfig,
     SparseAttentionConfig,
-    WeightedSparseAttentionIndexerConfig,
+    SparseAttentionIndexerConfig,
 )
 from lalamo.modules.transformer import TransformerConfig
 from lalamo.modules.transformer_layer import PreMixerMLPConfig, SublayerConfig, TransformerLayerConfig
@@ -38,13 +39,15 @@ from .foreign_config import ForeignLMConfig
 __all__ = ["NemoChonkConfig"]
 
 
+type Absent = Literal[None]  # noqa: PYI061 - cattrs skips validation for bare None.
+
 BLOCK_PATTERN = r"([M*])([E-]?)"
 
 
 @dataclass(frozen=True)
 class DecayConfig:
     activation: Literal["softplus"]
-    lower_bound: Literal[None]  # noqa: PYI061 - cattrs skips validation for bare None.
+    lower_bound: Absent
 
 
 @dataclass(frozen=True)
@@ -101,7 +104,7 @@ class ResidualStreamsConfig:
 
 @dataclass(frozen=True)
 class ResidualConfig:
-    residual_discount: Literal[None]  # noqa: PYI061 - cattrs skips validation for bare None.
+    residual_discount: Absent
     wide_residual: ResidualStreamsConfig
 
 
@@ -117,6 +120,13 @@ class NemoChonkConfig(ForeignLMConfig):
     vocab_size: int
     tied_embeddings: Literal[False]
     nope: Literal["nope"]
+    q_lora_rank: Absent
+    kv_lora_rank: Absent
+    kv_sharing: Absent
+    ragged_attention: Absent
+    softmax_tanh_gating: Absent
+    llama_4_scaling: Absent
+    yarn: Absent
     dsa: IndexerConfig
     moe: MoEConfig
     hybrid_layer_pattern: str
@@ -174,14 +184,15 @@ class NemoChonkConfig(ForeignLMConfig):
                 has_qkvg_biases=False,
                 has_out_biases=False,
             ),
-            indexer_config=WeightedSparseAttentionIndexerConfig(
-                query_norm_config=indexer_norm,
+            indexer_config=SparseAttentionIndexerConfig(
+                query_norm_config=None,
                 key_norm_config=indexer_norm,
                 num_heads=self.dsa.n_heads,
                 head_dim=self.dsa.head_dim,
                 compression_ratio=1,
                 token_budget=self.dsa.topk,
-                linear_config=linear,
+                has_head_weights=True,
+                query_projection_config=IndexerQueryProjectionConfig(norm_config=indexer_norm, linear_config=linear),
             ),
         )
         dense = DenseMLPConfig(
@@ -239,8 +250,8 @@ class NemoChonkConfig(ForeignLMConfig):
         model: Model,
         weights_dict: Mapping[str, Array],
         *,
-        implementation: CompressionImplementation = CompressionImplementation.INFERENCE,  # noqa: ARG002
+        implementation: CompressionImplementation = CompressionImplementation.INFERENCE,
     ) -> Model:
         assert isinstance(model, LanguageModel)
-        decoder = load_nemo_chonk_decoder(model.decoder, weights_dict)
+        decoder = load_nemo_chonk_decoder(model.decoder, weights_dict, implementation=implementation)
         return eqx.tree_at(lambda m: m.decoder, model, decoder)

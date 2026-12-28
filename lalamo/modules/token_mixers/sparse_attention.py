@@ -22,31 +22,66 @@ from lalamo.modules.token_mixer import (
     TokenMixerResult,
 )
 from lalamo.modules.utils import call_vmapped, call_vmapped_twice
+from lalamo.weight_matrix import MatmulConfig
 
 from .attention import Attention, AttentionConfig, SparseMask, _init_attention
 from .indexer_cache import DynamicIndexerCacheLayer, IndexerCacheLayer, StaticIndexerCacheLayer
 from .kv_cache import KVCacheLayer, tree_ancestor_mask
 
 __all__ = [
+    "IndexerQueryProjection",
+    "IndexerQueryProjectionConfig",
     "IndexerSelection",
     "SparseAttention",
     "SparseAttentionConfig",
     "SparseAttentionIndexer",
     "SparseAttentionIndexerConfig",
     "SparseAttentionStateLayer",
-    "WeightedSparseAttentionIndexer",
-    "WeightedSparseAttentionIndexerConfig",
 ]
 
 
 @dataclass(frozen=True)
+class IndexerQueryProjectionConfig(LalamoConfig):
+    norm_config: NormalizationConfig
+    linear_config: LinearConfig
+
+    def init(self, initializer: Initializer, model_dim: int, query_dim: int) -> "IndexerQueryProjection":
+        return IndexerQueryProjection(
+            config=self,
+            sharding_config=initializer.sharding_config,
+            norm=self.norm_config.init(initializer, model_dim),
+            linear=self.linear_config.init(initializer, model_dim, (query_dim,), has_biases=False),
+        )
+
+
+class IndexerQueryProjection(LalamoModule[IndexerQueryProjectionConfig]):
+    norm: Normalization
+    linear: Linear
+
+    def __call__(
+        self,
+        inputs: Float[Array, "tokens channels"],
+        forward_pass_config: MatmulConfig,
+        *,
+        keychain: Keychain,
+    ) -> Float[Array, "tokens query_channels"]:
+        (queries,) = call_vmapped(
+            self.linear, call_vmapped(self.norm, inputs), forward_pass_config=forward_pass_config, keychain=keychain
+        )
+        return queries
+
+
+@dataclass(frozen=True)
 class SparseAttentionIndexerConfig(LalamoConfig):
-    query_norm_config: NormalizationConfig
+    query_norm_config: NormalizationConfig | None
     key_norm_config: NormalizationConfig
     num_heads: int
     head_dim: int
     compression_ratio: int
     token_budget: int
+    has_head_weights: bool = False
+    # Projects queries from separately normalized inputs instead of the fused QKVG projection.
+    query_projection_config: IndexerQueryProjectionConfig | None = None
 
     def __post_init__(self) -> None:
         if self.token_budget % self.compression_ratio != 0:
@@ -60,35 +95,30 @@ class SparseAttentionIndexerConfig(LalamoConfig):
         return self.token_budget // self.compression_ratio
 
     @property
-    def projection_dim(self) -> int:
-        return (self.num_heads + 1) * self.head_dim
-
-    def init(self, initializer: Initializer, model_dim: int) -> "SparseAttentionIndexer":  # noqa: ARG002
-        return SparseAttentionIndexer(
-            config=self,
-            sharding_config=initializer.sharding_config,
-            query_norm=self.query_norm_config.init(initializer, input_dim=self.head_dim),
-            key_norm=self.key_norm_config.init(initializer, input_dim=self.head_dim),
-        )
-
-
-@dataclass(frozen=True)
-class WeightedSparseAttentionIndexerConfig(SparseAttentionIndexerConfig):
-    linear_config: LinearConfig
+    def query_dim(self) -> int:
+        return self.num_heads * self.head_dim
 
     @property
     def projection_dim(self) -> int:
-        return self.head_dim + self.num_heads
+        projection_dim = self.head_dim
+        if self.query_projection_config is None:
+            projection_dim += self.query_dim
+        if self.has_head_weights:
+            projection_dim += self.num_heads
+        return projection_dim
 
-    def init(self, initializer: Initializer, model_dim: int) -> "WeightedSparseAttentionIndexer":
-        return WeightedSparseAttentionIndexer(
+    def init(self, initializer: Initializer, model_dim: int) -> "SparseAttentionIndexer":
+        query_norm = query_projection = None
+        if self.query_norm_config is not None:
+            query_norm = self.query_norm_config.init(initializer, input_dim=self.head_dim)
+        if self.query_projection_config is not None:
+            query_projection = self.query_projection_config.init(initializer, model_dim, self.query_dim)
+        return SparseAttentionIndexer(
             config=self,
             sharding_config=initializer.sharding_config,
-            query_norm=self.query_norm_config.init(initializer, input_dim=model_dim),
-            query_projection=self.linear_config.init(
-                initializer, model_dim, (self.num_heads * self.head_dim,), has_biases=False
-            ),
+            query_norm=query_norm,
             key_norm=self.key_norm_config.init(initializer, input_dim=self.head_dim),
+            query_projection=query_projection,
         )
 
 
@@ -214,12 +244,13 @@ def tail_positions(
 
 
 class SparseAttentionIndexer(LalamoModule[SparseAttentionIndexerConfig]):
-    query_norm: Normalization
+    query_norm: Normalization | None
     key_norm: Normalization
+    query_projection: IndexerQueryProjection | None
 
     def __call__(
         self,
-        inputs: Float[Array, "suffix_tokens channels"],  # noqa: ARG002
+        inputs: Float[Array, "suffix_tokens channels"],
         projection: Float[Array, "suffix_tokens projection_channels"],
         positional_embeddings: PositionalEmbeddings | None,
         state: IndexerCacheLayer | None,
@@ -227,45 +258,30 @@ class SparseAttentionIndexer(LalamoModule[SparseAttentionIndexerConfig]):
         length_without_padding: Int[Array, ""] | int | None,
         forward_pass_config: MixerForwardPassConfig,
         *,
-        keychain: Keychain,  # noqa: ARG002
+        keychain: Keychain,
     ) -> IndexerSelection:
+        num_suffix_tokens, _ = inputs.shape
         if positional_embeddings is None:
-            raise ValueError("Sparse attention requires positional embeddings")
-        raw_queries, raw_keys = jnp.split(projection, [self.config.num_heads * self.config.head_dim], axis=-1)
-        query_heads = rearrange(
+            no_rotary_channels = jnp.zeros((num_suffix_tokens, 0), dtype=jnp.float32)
+            positional_embeddings = PositionalEmbeddings(cosines=no_rotary_channels, sines=no_rotary_channels)
+        if self.query_projection is not None:
+            separate_queries = self.query_projection(inputs, forward_pass_config.matmul_config, keychain=keychain)
+            projection = jnp.concatenate([separate_queries, projection], axis=-1)
+        raw_queries, raw_keys, head_weights = jnp.split(
+            projection, [self.config.query_dim, self.config.query_dim + self.config.head_dim], axis=-1
+        )
+        queries = rearrange(
             raw_queries,
             "tokens (heads head_channels) -> tokens heads head_channels",
             heads=self.config.num_heads,
             head_channels=self.config.head_dim,
         )
-        normalized_query_heads = call_vmapped_twice(self.query_norm, query_heads)
-        queries = call_vmapped(positional_embeddings.apply, normalized_query_heads, in_axes=1, out_axes=1)
-        return self.select(
-            queries,
-            raw_keys,
-            None,
-            positional_embeddings,
-            state,
-            suffix_mask,
-            length_without_padding,
-            forward_pass_config,
-        )
-
-    def select(
-        self,
-        queries: Float[Array, "suffix_tokens heads head_channels"],
-        raw_keys: Float[Array, "suffix_tokens head_channels"],
-        head_weights: Float[Array, "suffix_tokens heads"] | None,
-        positional_embeddings: PositionalEmbeddings,
-        state: IndexerCacheLayer | None,
-        suffix_mask: Bool[Array, "suffix_tokens suffix_tokens"],
-        length_without_padding: Int[Array, ""] | int | None,
-        forward_pass_config: MixerForwardPassConfig,
-    ) -> IndexerSelection:
+        if self.query_norm is not None:
+            queries = call_vmapped_twice(self.query_norm, queries)
+        queries = call_vmapped(positional_embeddings.apply, queries, in_axes=1, out_axes=1)
         if state is None:
             state = DynamicIndexerCacheLayer.empty(self.config.compression_ratio, self.config.head_dim, raw_keys.dtype)
         ratio = self.config.compression_ratio
-        num_suffix_tokens, _ = raw_keys.shape
 
         path_lengths = state.num_tokens + jnp.sum(suffix_mask, axis=1, dtype=jnp.int32)
         window_positions = path_window_positions_at_ratio(suffix_mask, path_lengths, state.num_tokens, ratio)
@@ -280,7 +296,7 @@ class SparseAttentionIndexer(LalamoModule[SparseAttentionIndexerConfig]):
             state.num_tokens // ratio,
             suffix_block_keys,
             suffix_mask & completes_block[None, :],
-            head_weights,
+            head_weights if self.config.has_head_weights else None,
         )
         top_blocks = select_top_blocks(
             scores,
@@ -301,51 +317,10 @@ class SparseAttentionIndexer(LalamoModule[SparseAttentionIndexerConfig]):
         )
 
 
-class WeightedSparseAttentionIndexer(SparseAttentionIndexer):
-    query_projection: Linear
-
-    def __call__(
-        self,
-        inputs: Float[Array, "suffix_tokens channels"],
-        projection: Float[Array, "suffix_tokens projection_channels"],
-        positional_embeddings: PositionalEmbeddings | None,
-        state: IndexerCacheLayer | None,
-        suffix_mask: Bool[Array, "suffix_tokens suffix_tokens"],
-        length_without_padding: Int[Array, ""] | int | None,
-        forward_pass_config: MixerForwardPassConfig,
-        *,
-        keychain: Keychain,
-    ) -> IndexerSelection:
-        if positional_embeddings is not None:
-            raise ValueError("Positional embeddings are not supported for weighted sparse attention.")
-        (raw_queries,) = call_vmapped(
-            self.query_projection,
-            call_vmapped(self.query_norm, inputs),
-            forward_pass_config=forward_pass_config.matmul_config,
-            keychain=keychain,
-        )
-        raw_keys, head_weights = jnp.split(projection, [self.config.head_dim], axis=-1)
-        num_suffix_tokens, _ = inputs.shape
-        return self.select(
-            rearrange(
-                raw_queries,
-                "tokens (heads head_channels) -> tokens heads head_channels",
-                heads=self.config.num_heads,
-            ),
-            raw_keys,
-            head_weights,
-            PositionalEmbeddings.identity(num_suffix_tokens),
-            state,
-            suffix_mask,
-            length_without_padding,
-            forward_pass_config,
-        )
-
-
 @dataclass(frozen=True)
 class SparseAttentionConfig(TokenMixerConfig):
     attention_config: AttentionConfig
-    indexer_config: SparseAttentionIndexerConfig | WeightedSparseAttentionIndexerConfig
+    indexer_config: SparseAttentionIndexerConfig
 
     def __post_init__(self) -> None:
         config = self.attention_config
@@ -412,8 +387,8 @@ class SparseAttention(
         queries, keys, values, indexer_projection, gate = self.attention.project_heads(
             inputs, positional_embeddings, forward_pass_config, keychain=qkvg_keychain
         )
-
         assert indexer_projection is not None
+
         num_suffix_tokens, _ = inputs.shape
         if attention_parent_indices is None:
             suffix_mask = jnp.tril(jnp.ones((num_suffix_tokens, num_suffix_tokens), dtype=jnp.bool))
