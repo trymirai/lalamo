@@ -1,6 +1,5 @@
 from dataclasses import dataclass, replace
 from enum import StrEnum
-from functools import partial
 from typing import NamedTuple
 
 import equinox as eqx
@@ -318,12 +317,10 @@ class LatentAttentionConfig(AttentionConfig):
     def init(
         self, initializer: Initializer, model_dim: int, *, fused_projection_dims: tuple[int, ...] = ()
     ) -> "Attention":
-        if fused_projection_dims:
-            raise ValueError("Latent attention does not support fused indexer projections.")
         linear = self.qkvg_projection_config
         query_dim = self.num_heads * self.head_dim
         key_value_dim = self.num_heads * (2 * self.head_dim - self.rope_dim)
-        output_dims = (self.query_rank, self.key_value_rank, self.rope_dim)
+        output_dims = (self.query_rank, self.key_value_rank, self.rope_dim, *fused_projection_dims)
         if self.has_gate:
             output_dims = (*output_dims, query_dim)
         return replace(
@@ -523,24 +520,25 @@ class Attention(TokenMixerBase[AttentionConfig, KVCacheLayer, Float[Array, "suff
         Float[Array, "tokens indexer_channels"] | None,
         Float[Array, "tokens heads*head_channels"] | None,
     ]:
-        project = partial(
-            call_vmapped, self.qkvg_projection, inputs, forward_pass_config=forward_pass_config.matmul_config
+        qkvg_keychain, latent_keychain = keychain.split()
+        projections = call_vmapped(
+            self.qkvg_projection,
+            inputs,
+            forward_pass_config=forward_pass_config.matmul_config,
+            keychain=qkvg_keychain if self.latent_projection is not None else keychain,
         )
-        if self.latent_projection is None:
-            projections = project(keychain=keychain)
-        else:
-            qkvg_keychain, latent_keychain = keychain.split()
-            projections = self.latent_projection(
-                project(keychain=qkvg_keychain),
+        gate = projections[-1] if self.config.has_gate else None
+        qkvi_projections = projections[:-1] if self.config.has_gate else projections
+        if self.latent_projection is not None:
+            qkvi_projections = self.latent_projection(
+                qkvi_projections,
                 self.config.num_heads,
                 forward_pass_config.matmul_config,
                 keychain=latent_keychain,
             )
-        queries = self.prepare_query_heads(projections[0], positional_embeddings)
-        gate = projections[-1] if self.config.has_gate else None
+        queries = self.prepare_query_heads(qkvi_projections[0], positional_embeddings)
         if self.config.is_kv_sharing:
             return queries, None, None, None, gate
-        qkvi_projections = projections[:-1] if self.config.has_gate else projections
         _, keys, values, *indexer = qkvi_projections
         indexer_projection = None
         if indexer:

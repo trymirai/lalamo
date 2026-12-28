@@ -32,7 +32,7 @@ class LatentAttentionProjection(eqx.Module):
         *,
         keychain: Keychain,
     ) -> tuple[Float[Array, "tokens _"], ...]:
-        query, key_value, rotary_key, *gate = projections
+        query, key_value, rotary_key, *indexer = projections
         _, rope_dim = rotary_key.shape
         query_keychain, key_value_keychain = keychain.split()
         query_latent = call_vmapped(self.query_norm, query)
@@ -53,6 +53,5 @@ class LatentAttentionProjection(eqx.Module):
             rearrange(queries, "tokens heads head_channels -> tokens (heads head_channels)"),
             rearrange(keys, "tokens heads head_channels -> tokens (heads head_channels)"),
             rearrange(values, "tokens heads head_channels -> tokens (heads head_channels)"),
-            query_latent,
-            *gate,
+            *(jnp.concatenate([query_latent, projection], axis=-1) for projection in indexer),
         )

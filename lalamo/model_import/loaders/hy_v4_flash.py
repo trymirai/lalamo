@@ -101,10 +101,19 @@ def load_hy_attention(
     latent = attention.latent_projection
     assert latent is not None
     linear = partial(load_linear, implementation=implementation)
+    indexer_sublayers = []
+    if isinstance(mixer, SparseAttention):
+        indexer_sublayers = [
+            "compressed_indexer.token_key_projection",
+            "compressed_indexer.head_weight_projection",
+        ]
     attention = replace(
         attention,
         qkvg_projection=linear(
-            attention.qkvg_projection, weights, path, ["q_a_proj", "kv_a_proj_with_mqa", "linear_gate"]
+            attention.qkvg_projection,
+            weights,
+            path,
+            ["q_a_proj", "kv_a_proj_with_mqa", *indexer_sublayers, "linear_gate"],
         ),
         latent_projection=replace(
             latent,
@@ -128,9 +137,6 @@ def load_hy_attention(
         indexer=replace(
             indexer,
             query=linear(indexer.query, weights, indexer_path / "query_projection"),
-            token_key_and_weight=linear(
-                indexer.token_key_and_weight, weights, indexer_path, ["token_key_projection", "head_weight_projection"]
-            ),
             token_key_norm=load_rmsnorm(indexer.token_key_norm, weights, indexer_path / "token_key_norm"),
             value_gate=linear(
                 indexer.value_gate, weights, indexer_path, ["key_value_projection", "key_gate_projection"]
