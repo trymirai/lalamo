@@ -161,8 +161,6 @@ from .token_mixers.kv_cache import (
 from .transformer import Transformer, TransformerConfig, TransformerForwardPassConfig, TransformerResult
 from .transformer_layer import (
     OutputConvConfig,
-    PreMixerMLP,
-    PreMixerMLPConfig,
     Sublayer,
     SublayerActivationTrace,
     SublayerConfig,
@@ -263,8 +261,6 @@ __all__ = [
     "PerLayerEmbeddingInjectionConfig",
     "PositionalEmbeddingSelector",
     "PositionalEmbeddings",
-    "PreMixerMLP",
-    "PreMixerMLPConfig",
     "ProjectionLayout",
     "QKVInputs",
     "QKVReadMode",

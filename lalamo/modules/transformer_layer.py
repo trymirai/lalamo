@@ -327,15 +327,13 @@ class PreMixerMLPConfig(LalamoConfig):
         self, initializer: Initializer, residual_config: ResidualConfig, model_dim: int, hidden_dim: int
     ) -> "PreMixerMLP":
         return PreMixerMLP(
-            config=self,
-            sharding_config=initializer.sharding_config,
             residual_head=residual_config.init_head(initializer, model_dim),
             norm=self.norm_config.init(initializer, model_dim),
             body=self.body_config.init(initializer, model_dim, hidden_dim),
         )
 
 
-class PreMixerMLP[StreamT](LalamoModule[PreMixerMLPConfig]):
+class PreMixerMLP[StreamT](eqx.Module):
     residual_head: ResidualHeadBase[ResidualConfig, StreamT]
     norm: Normalization
     body: MLPBase
@@ -595,7 +593,7 @@ class TransformerLayer[StreamT, MixerInputT](LalamoModule[TransformerLayerConfig
                 added_sharding_axis=self.sharding_config.resolve_axis(LogicalAxis.BATCH),
             )
 
-        pre_mixer_stream = stream
+        pre_mixer_stream = stream if self.pre_mixer_mlp is not None else None
         stream, mixer_trace, updated_mixer_state, updated_mixer_output_conv_state = self.mixer(
             stream,
             call_mixer_body,
@@ -608,38 +606,36 @@ class TransformerLayer[StreamT, MixerInputT](LalamoModule[TransformerLayerConfig
 
         suffix_gather_stage = self.suffix_gather_stage
         if return_suffix_tokens is not None and suffix_gather_stage == 0:
-            if self.pre_mixer_mlp is None:
-                stream, context = gather_suffix_stream(stream, context, return_suffix_tokens, self.sharding_config)
-            else:
-                (stream, pre_mixer_stream), context = gather_suffix_stream(
-                    (stream, pre_mixer_stream), context, return_suffix_tokens, self.sharding_config
-                )
+            (stream, pre_mixer_stream), context = gather_suffix_stream(
+                (stream, pre_mixer_stream), context, return_suffix_tokens, self.sharding_config
+            )
 
-        mlp_config = forward_pass_config.mlp_forward_pass_config
         mlp_trace = updated_mlp_output_conv_state = None
         if self.mlp is not None:
+            mlp_config = forward_pass_config.mlp_forward_pass_config
+            lengths = context.lengths_without_padding
+            shortcut = None
+            if self.pre_mixer_mlp is not None:
+                assert pre_mixer_stream is not None
+                mlp_keychain, shortcut_keychain = mlp_keychain.split()
+                shortcut = self.pre_mixer_mlp(pre_mixer_stream, lengths, mlp_config, keychain=shortcut_keychain)
             mlp_body = self.mlp.body
 
             def call_mlp_body(
                 mlp_inputs: Float[Array, "batch suffix_tokens channels"],
                 body_keychain: Keychain,
             ) -> tuple[Float[Array, "batch suffix_tokens channels"], None]:
-                lengths = context.lengths_without_padding
-                if self.pre_mixer_mlp is None:
-                    return mlp_body(mlp_inputs, lengths, mlp_config, keychain=body_keychain), None
-                body_keychain, pre_mixer_keychain = body_keychain.split()
                 outputs = mlp_body(mlp_inputs, lengths, mlp_config, keychain=body_keychain)
-                pre_mixer_outputs = self.pre_mixer_mlp(
-                    pre_mixer_stream, lengths, mlp_config, keychain=pre_mixer_keychain
-                )
-                return outputs + pre_mixer_outputs, None
+                if shortcut is not None:
+                    outputs = outputs + shortcut
+                return outputs, None
 
             stream, mlp_trace, _, updated_mlp_output_conv_state = self.mlp(
                 stream,
                 call_mlp_body,
                 mlp_config.matmul_config,
                 output_conv_state=mlp_output_conv_state,
-                lengths_without_padding=context.lengths_without_padding,
+                lengths_without_padding=lengths,
                 return_updated_state=needs_updated_state,
                 keychain=mlp_keychain,
             )
