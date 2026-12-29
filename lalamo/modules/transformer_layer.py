@@ -376,11 +376,11 @@ class TransformerLayerConfig(LalamoConfig):
     prologue_configs: tuple[StreamOpConfig, ...] = dataclass_field(default=(), kw_only=True)
     mixer: SublayerConfig[TokenMixerConfig]
     mlp: SublayerConfig[MLPConfig] | None
+    pre_mixer_mlp_config: PreMixerMLPConfig | None = dataclass_field(default=None, kw_only=True)
     epilogue_configs: tuple[StreamOpConfig, ...] = dataclass_field(default=(), kw_only=True)
     hidden_dim: int | None = None
     kv_source_layer_index: int | None = None
     rope_config: RoPEConfig | None = None
-    pre_mixer_mlp_config: PreMixerMLPConfig | None = None
 
     def __post_init__(self) -> None:
         if self.mlp is None and self.pre_mixer_mlp_config is not None:
@@ -460,8 +460,8 @@ class TransformerLayer[StreamT, MixerInputT](LalamoModule[TransformerLayerConfig
     prologue: tuple[StreamOpBase[StreamOpConfig, StreamT, StateLayerBase], ...]
     mixer: Sublayer[TokenMixerBase, StreamT, MixerInputT]
     mlp: Sublayer[MLPBase, StreamT, Float[Array, "batch suffix_tokens channels"]] | None
-    epilogue: tuple[StreamOpBase[StreamOpConfig, StreamT, StateLayerBase], ...]
     pre_mixer_mlp: PreMixerMLP[StreamT] | None
+    epilogue: tuple[StreamOpBase[StreamOpConfig, StreamT, StateLayerBase], ...]
 
     @property
     def suffix_gather_stage(self) -> int:

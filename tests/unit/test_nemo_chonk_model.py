@@ -28,8 +28,8 @@ CHUNKS = (13, 1, 9)
 PARAMS = {
     "dim": DIM,
     "vocab_size": VOCAB,
-    "n_layers": 6,
-    "hybrid_layer_pattern": "M-M*EM",
+    "n_layers": 7,
+    "hybrid_layer_pattern": "M-M*EME",
     "hidden_dim": 48,
     "n_heads": 4,
     "n_kv_heads": 1,
@@ -198,7 +198,7 @@ class TorchReference:
             mixer = self.sparse if i == 3 else self.delta
             before = streams
             streams = self.write(f"{path}.attention_connection", streams, mixer(f"{path}.attention", x))
-            if i in (2, 5):
+            if i == 2:
                 continue
             ffn = "layers.1" if i == 0 else path
             x = self.rms(f"{ffn}.ffn_norm", self.read(f"{ffn}.ffn_connection.reader", streams))
@@ -231,6 +231,11 @@ def test_nemo_chonk_decoder() -> None:
         prefill = forward(ids, positions).logits
         empty_state = decoder.init_static_state(batch, tokens, jnp.float32)
         assert_close(result=prefill, reference=logits, atol=1e-5, rtol=1e-4)
+        for mode in ForwardPassMode:
+            inference_config = DecoderForwardPassConfig.for_inference(mode)
+            inference = forward(ids, positions, forward_pass_config=inference_config).logits.astype(jnp.float32)
+            # BF16 rounding can change which experts or tokens a layer selects.
+            assert_close(result=inference, reference=logits, atol=0.1, fraction_of_allowed_violations=0.02)
 
         transformer = config.transformer_forward_pass_config
         mlp = replace(transformer.mlp_forward_pass_config, mode=ForwardPassMode.SINGLE_TOKEN)

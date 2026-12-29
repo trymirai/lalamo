@@ -330,6 +330,12 @@ class WideResidualConfig(ResidualConfig):
     stream_count: int
     max_forget: float
 
+    def __post_init__(self) -> None:
+        if self.stream_count < 1:
+            raise ValueError(f"Wide residuals require at least one stream, got {self.stream_count}.")
+        if not 0 <= self.max_forget <= 1:
+            raise ValueError(f"max_forget must be between 0 and 1, got {self.max_forget}.")
+
     def init_head(self, initializer: Initializer, model_dim: int) -> "WideResidualHead":  # noqa: ARG002
         return WideResidualHead(
             config=self,
