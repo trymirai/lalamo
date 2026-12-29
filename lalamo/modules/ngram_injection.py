@@ -28,13 +28,14 @@ __all__ = [
     "NGramInjectionState",
     "multiply_limbs",
     "ngram_bucket_ids",
+    "ngram_table_for_export",
     "remainder_of_limbs",
 ]
 
 
 # N-gram tables are always exported as interleaved rows, so uzu can read a row in one go. The returned
 # `HybridMatrix` is interleaved too: its `quantized` is an `InterleavedRowsMatrix`.
-def _ngram_table_for_export(table: EmbeddingMatrix) -> InterleavedRowsMatrix | HybridMatrix:
+def ngram_table_for_export(table: EmbeddingMatrix) -> InterleavedRowsMatrix | HybridMatrix:
     match table:
         case InterleavedRowsMatrix() | HybridMatrix(quantized=InterleavedRowsMatrix()):
             return table
@@ -237,7 +238,7 @@ class NGramInjection(
     conv: SeparableCausalConv
 
     def export(self) -> ExportResults:
-        return Exportable.export(replace(self, ngram_embedding=_ngram_table_for_export(self.ngram_embedding)))
+        return Exportable.export(replace(self, ngram_embedding=ngram_table_for_export(self.ngram_embedding)))
 
     def __call__(
         self,

@@ -126,16 +126,25 @@ class HFHyV4FlashTextConfig:
     engram_isolate_fffd_namespace: Literal[False]
 
     def __post_init__(self) -> None:
-        assert len(self.layer_types) == len(self.mlp_layer_types) == len(self.indexer_types) == self.num_hidden_layers
-        assert self.qk_nope_head_dim == self.swa_qk_nope_head_dim
-        assert self.qk_rope_head_dim == self.swa_qk_rope_head_dim
-        assert self.v_head_dim == self.swa_v_head_dim == self.qk_nope_head_dim + self.qk_rope_head_dim
-        assert self.compressed_indexer_head_dim >= self.qk_rope_head_dim
-        assert self.compressed_indexer_compress_ratio > 0
-        assert set(self.engram_layer_ids) == self.engram_layer_head_vocab_sizes.keys()
-        assert all(1 <= layer_id <= self.num_hidden_layers for layer_id in self.engram_layer_ids)
-        assert self.engram_n_head_per_ngram > 0
-        assert self.engram_n_embed_per_ngram % self.engram_n_head_per_ngram == 0
+        schedules = (self.layer_types, self.mlp_layer_types, self.indexer_types)
+        if any(len(schedule) != self.num_hidden_layers for schedule in schedules):
+            raise ValueError(f"Expected {self.num_hidden_layers} entries in every layer schedule.")
+        head_dims = (self.qk_nope_head_dim, self.qk_rope_head_dim, self.v_head_dim)
+        if head_dims != (self.swa_qk_nope_head_dim, self.swa_qk_rope_head_dim, self.swa_v_head_dim):
+            raise ValueError("Sliding and global attention must have the same head dimensions.")
+        if self.v_head_dim != self.qk_nope_head_dim + self.qk_rope_head_dim:
+            raise ValueError("Values must have the same head dimension as queries and keys.")
+        if self.compressed_indexer_head_dim < self.qk_rope_head_dim:
+            raise ValueError("Indexer heads must fit the rotary channels.")
+        if set(self.engram_layer_ids) != self.engram_layer_head_vocab_sizes.keys():
+            raise ValueError("Expected n-gram vocabulary sizes for exactly the Engram layers.")
+        if not all(1 <= layer_id <= self.num_hidden_layers for layer_id in self.engram_layer_ids):
+            raise ValueError(f"Engram layers {self.engram_layer_ids} are outside the model.")
+        if self.engram_n_embed_per_ngram % self.engram_n_head_per_ngram != 0:
+            raise ValueError("The n-gram embedding must split evenly into heads.")
+        for orders in self.engram_layer_head_vocab_sizes.values():
+            if any(len(sizes) != self.engram_n_head_per_ngram for sizes in orders):
+                raise ValueError(f"Expected {self.engram_n_head_per_ngram} heads for every n-gram order.")
 
     def to_decoder_config(self) -> DecoderConfig:
         linear = LinearConfig()
@@ -214,7 +223,6 @@ class HFHyV4FlashTextConfig:
             prologue = ()
             if layer_id in self.engram_layer_ids:
                 orders = self.engram_layer_head_vocab_sizes[layer_id]
-                assert all(len(sizes) == self.engram_n_head_per_ngram for sizes in orders)
                 prologue = (
                     EngramConfig(
                         token_vocab_size=self.vocab_size,

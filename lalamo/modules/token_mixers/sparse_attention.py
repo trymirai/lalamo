@@ -111,8 +111,8 @@ class GatedPooling(LalamoModule[GatedPoolingConfig]):
             forward_pass_config=forward_pass_config,
             keychain=keychain,
         )
-        weights = jax.nn.softmax(gates + self.position_bias, axis=1)
-        return rotary_first(jnp.sum(weights * values, axis=1), rope_dim)
+        weights = jax.nn.softmax(gates.astype(jnp.float32) + self.position_bias.astype(jnp.float32), axis=1)
+        return rotary_first(jnp.sum(weights * values.astype(jnp.float32), axis=1), rope_dim)
 
 
 @dataclass(frozen=True)
@@ -137,6 +137,8 @@ class SparseAttentionIndexerConfig(LalamoConfig):
                 f"token_budget ({self.token_budget}) must be divisible by"
                 f" compression_ratio ({self.compression_ratio})",
             )
+        if self.block_budget <= self.keeps_current_block:
+            raise ValueError(f"token_budget ({self.token_budget}) leaves no block to select.")
 
     @property
     def block_budget(self) -> int:
@@ -182,7 +184,7 @@ def block_scores(
     )
     head_scores = jax.nn.relu(head_scores)
     if head_weights is not None:
-        head_scores = head_scores * head_weights[..., None]
+        head_scores = head_scores * head_weights.astype(jnp.float32)[..., None]
     return jnp.sum(head_scores, axis=1) * head_dim**-0.5
 
 
@@ -308,14 +310,11 @@ class SparseAttentionIndexer(LalamoModule[SparseAttentionIndexerConfig]):
         if positional_embeddings is None:
             no_rotary_channels = jnp.zeros((num_suffix_tokens, 0), dtype=jnp.float32)
             positional_embeddings = PositionalEmbeddings(cosines=no_rotary_channels, sines=no_rotary_channels)
-        if self.query_projection is not None:
-            separate_queries = self.query_projection(
-                inputs, forward_pass_config.matmul_config, keychain=query_keychain
-            )
-            projection = jnp.concatenate([separate_queries, projection], axis=-1)
-        raw_queries, raw_keys, head_weights = jnp.split(
-            projection, [self.config.query_dim, self.config.query_dim + self.config.head_dim], axis=-1
-        )
+        if self.query_projection is None:
+            raw_queries, projection = jnp.split(projection, [self.config.query_dim], axis=-1)
+        else:
+            raw_queries = self.query_projection(inputs, forward_pass_config.matmul_config, keychain=query_keychain)
+        raw_keys, head_weights = jnp.split(projection, [self.config.head_dim], axis=-1)
         queries = rearrange(
             raw_queries,
             "tokens (heads head_channels) -> tokens heads head_channels",

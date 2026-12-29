@@ -104,7 +104,7 @@ def load_nemo_chonk_moe(
         scales = jnp.stack([weights_dict[expert_path / "weight_scale"] for expert_path in expert_paths])
         blocks = jnp.stack([weights_dict[expert_path / "weight"] for expert_path in expert_paths])
         weights = load_mxfp4_matrix(
-            projection.weights, blocks.reshape(*scales.shape, -1), scales, implementation=implementation
+            projection.weights, blocks.reshape(*blocks.shape[:2], -1, 16), scales, implementation=implementation
         )
         return replace(projection, weights=weights)
 

@@ -62,9 +62,6 @@ def load_engram(
     bound = np.iinfo(np.int64).max // vocab_size // 2
     rng = np.random.default_rng(seed + 10007 * layer_id)
     multipliers = rng.integers(0, bound, size=config.ngram_size) * 2 + 1
-    # Store each token's 64-bit products as two 32-bit limbs so hashing works with JAX x64 disabled.
-    products = token_map[:, None] * multipliers
-    product_limbs = np.stack([products, products >> 32], axis=-1).astype(np.uint32)
     stream_count, _ = module.stream_scales.shape
 
     def scales(name: str, count: int) -> Array:
@@ -72,7 +69,8 @@ def load_engram(
 
     return replace(
         module,
-        products=jnp.asarray(product_limbs),
+        token_map=jnp.asarray(token_map, dtype=jnp.uint32),
+        multipliers=jnp.asarray(np.stack([multipliers, multipliers >> 32], axis=-1).astype(np.uint32)),
         ngram_embedding=load_input_embedding_matrix(
             module.ngram_embedding, weights, path / "multi_head_embedding.embedding", implementation=implementation
         ),

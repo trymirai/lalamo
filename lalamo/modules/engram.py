@@ -8,12 +8,12 @@ from jaxtyping import Array, DTypeLike, Float, Int, UInt32
 
 from lalamo.exportable import Exportable, ExportResults
 from lalamo.initializer import Initializer
-from lalamo.module import Keychain, LogicalAxis
+from lalamo.module import Keychain, LogicalAxis, field
 from lalamo.weight_matrix import EmbeddingMatrix
 
 from .hyper_connection import HyperConnectionConfig
 from .linear import Linear, LinearConfig
-from .ngram_injection import _ngram_table_for_export, ngram_bucket_ids
+from .ngram_injection import ngram_bucket_ids, ngram_table_for_export
 from .normalization import Normalization, NormalizationConfig
 from .residual import ResidualConfig, normalize_streams
 from .stream_ops import StreamOpBase, StreamOpConfig, StreamOpContext
@@ -62,7 +62,8 @@ class EngramConfig(StreamOpConfig):
         return Engram(
             config=self,
             sharding_config=initializer.sharding_config,
-            products=initializer.zeros((self.token_vocab_size, self.ngram_size, 2), dtype=jnp.uint32),
+            token_map=initializer.zeros((self.token_vocab_size,), dtype=jnp.uint32),
+            multipliers=initializer.zeros((self.ngram_size, 2), dtype=jnp.uint32),
             ngram_embedding=initializer.embedding_matrix(sum(self.head_vocab_sizes), self.head_dim),
             lookup_norm=self.norm_config.init_mixture(initializer, heads, self.head_dim),
             key_value_projection=self.linear_config.init(
@@ -76,7 +77,9 @@ class EngramConfig(StreamOpConfig):
 
 
 class Engram(StreamOpBase[EngramConfig, Float[Array, "batch tokens streams channels"], EngramState]):
-    products: UInt32[Array, "vocab orders 2"]
+    token_map: UInt32[Array, " vocab"] = field(trainable=False)
+    # One 64-bit factor per position in the n-gram, as low and high 32-bit limbs.
+    multipliers: UInt32[Array, "ngram_size 2"] = field(trainable=False)
     ngram_embedding: EmbeddingMatrix
     lookup_norm: Normalization
     key_value_projection: Linear
@@ -86,7 +89,7 @@ class Engram(StreamOpBase[EngramConfig, Float[Array, "batch tokens streams chann
     stream_scales: Float[Array, "streams channels"]
 
     def export(self) -> ExportResults:
-        return Exportable.export(replace(self, ngram_embedding=_ngram_table_for_export(self.ngram_embedding)))
+        return Exportable.export(replace(self, ngram_embedding=ngram_table_for_export(self.ngram_embedding)))
 
     def init_static_state(self, capacity: int, dtype: DTypeLike) -> EngramState:  # noqa: ARG002
         return EngramState(jnp.full((self.config.ngram_size - 1,), self.config.pad_token_id, dtype=jnp.int32))
@@ -110,10 +113,11 @@ class Engram(StreamOpBase[EngramConfig, Float[Array, "batch tokens streams chann
         if lengths is not None:
             lengths = lengths + history_size
         updated = gather_suffix_tokens(history, lengths, history_size, self.sharding_config)
-        products = [
-            self.products[history[:, history_size - shift : history_size - shift + tokens], shift]
-            for shift in range(self.config.ngram_size)
-        ]
+        hash_ids = self.token_map[history]
+        products = []
+        for shift, (low, high) in enumerate(self.multipliers):
+            ids = hash_ids[:, history_size - shift : history_size - shift + tokens]
+            products.append(jnp.stack([ids * low, jax.lax.mulhi(ids, low) + ids * high], axis=-1))
         indices = ngram_bucket_ids(products, 32, self.config.head_vocab_sizes, self.config.heads_per_ngram)
         embedding_key, projection_key = keychain.split()
         rows = self.ngram_embedding.lookup_embedding(indices, dtype=stream.dtype, keychain=embedding_key)

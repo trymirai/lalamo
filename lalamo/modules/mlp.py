@@ -680,7 +680,7 @@ class MixtureOfExperts(MLPBase[MixtureOfExpertsConfig]):
                 keychain=shared_expert_keychain,
                 in_axes=(0, None),
             )
-            result = result + shared_weight * shared_outputs.astype(jnp.float32).sum(axis=0)
+            result = result.astype(jnp.float32) + shared_weight * shared_outputs.astype(jnp.float32).sum(axis=0)
         return result.astype(token_input.dtype)
 
     @eqx.filter_jit
@@ -1010,7 +1010,8 @@ class MixtureOfExperts(MLPBase[MixtureOfExpertsConfig]):
                 in_axes=((0, None), (None, 0)),
                 added_sharding_axes=(None, self.sharding_config.resolve_axis(LogicalAxis.BATCH)),
             )
-            expert_result = expert_result + shared_weights * shared_outputs.astype(jnp.float32).sum(axis=0)
+            shared_result = shared_weights * shared_outputs.astype(jnp.float32).sum(axis=0)
+            expert_result = expert_result.astype(jnp.float32) + shared_result
 
         return rearrange(
             expert_result.astype(inputs.dtype),

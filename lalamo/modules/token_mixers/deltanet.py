@@ -50,6 +50,10 @@ class DeltaNetConfig(TokenMixerConfig):
     updates_per_token: int = 1
     gate_before_per_head_norm: bool = False
 
+    def __post_init__(self) -> None:
+        if self.updates_per_token < 1:
+            raise ValueError(f"DeltaNet requires at least one update per token, got {self.updates_per_token}.")
+
     def init(
         self,
         initializer: Initializer,
@@ -330,6 +334,7 @@ class DeltaNet(TokenMixerBase[DeltaNetConfig, SSMStateLayer, Float[Array, "suffi
         key = key * jax.lax.rsqrt((key * key).sum(axis=-1, keepdims=True) + eps)
         query = query * scale
         if updates > 1:
+            # The state decays once, before the first update, and is read once, after the last.
             query = jnp.zeros_like(key).at[updates - 1 :: updates].set(query)
             decay_factor = jnp.zeros_like(beta).at[::updates].set(decay_factor)
 

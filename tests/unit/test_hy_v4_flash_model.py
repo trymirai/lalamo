@@ -278,6 +278,21 @@ def test_prefill_matches_torch_and_chunked_decoding() -> None:
             tokens, positions, lengths_without_padding=lengths, forward_pass_config=prefill, keychain=keychain
         )
         assert_close(result=full.logits[live], reference=torch_to_jax(expected)[live], atol=1e-5, rtol=1e-4)
+        for mode in ForwardPassMode:
+            inference = decoder(
+                tokens,
+                positions,
+                lengths_without_padding=lengths,
+                forward_pass_config=DecoderForwardPassConfig.for_inference(mode),
+                keychain=keychain,
+            )
+            # BF16 rounding can change which experts or tokens a layer selects.
+            assert_close(
+                result=inference.logits[live].astype(jnp.float32),
+                reference=torch_to_jax(expected)[live],
+                atol=0.1,
+                fraction_of_allowed_violations=0.05,
+            )
         state = decoder.init_static_state(2, NUM_TOKENS, jnp.float32)
         start = jnp.zeros_like(lengths)
         rows = jnp.arange(2)[:, None]

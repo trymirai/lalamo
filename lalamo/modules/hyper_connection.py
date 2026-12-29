@@ -22,6 +22,10 @@ class HyperConnectionConfig(ResidualConfig):
     gate_epsilon: float
     write_scale: float
 
+    def __post_init__(self) -> None:
+        if self.stream_count < 1:
+            raise ValueError(f"Hyper-connections require at least one stream, got {self.stream_count}.")
+
     def init_gates(self, initializer: Initializer, model_dim: int, num_gates: int) -> "StreamGates":
         return StreamGates(
             config=self,

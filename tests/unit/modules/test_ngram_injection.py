@@ -21,7 +21,7 @@ from lalamo.initializer import RandomInitializer
 from lalamo.model_import.loaders.huggingface import load_ngram_injection
 from lalamo.module import LogicalAxis
 from lalamo.modules import StreamOpContext, TransformerForwardPassConfig
-from lalamo.modules.ngram_injection import _ngram_table_for_export, multiply_limbs, remainder_of_limbs
+from lalamo.modules.ngram_injection import multiply_limbs, ngram_table_for_export, remainder_of_limbs
 from lalamo.utils.parameter_path import ParameterPath
 from lalamo.utils.torch_interop import torch_to_jax
 from lalamo.weight_matrix import Layout
@@ -234,7 +234,7 @@ def test_hybrid_ngram_table_keeps_incoherence_signs_outside_records() -> None:
         sharding_config=make_test_sharding_config(),
         is_sharded=False,
     )
-    exported_table = _ngram_table_for_export(hybrid)
+    exported_table = ngram_table_for_export(hybrid)
 
     exported = exported_table.export()
     assert set(exported.arrays) == {"quantized.records", "incoherence_signs.output_signs"}

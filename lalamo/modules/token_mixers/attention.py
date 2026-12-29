@@ -258,6 +258,8 @@ class AttentionConfig(TokenMixerConfig):
         if self.latent_projection_config is not None:
             if self.stacked_projection_config is not None or self.is_kv_sharing or self.num_groups != self.num_heads:
                 raise ValueError("Latent projections require their own key and value for each query head.")
+            if self.has_qkvg_biases:
+                raise ValueError("Latent projections have no biases.")
             rope_dim = self.latent_projection_config.rope_dim
             if rope_dim % 2 or rope_dim > self.head_dim:
                 raise ValueError("Rotary dimensions must form pairs and fit the attention head width.")
