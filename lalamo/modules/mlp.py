@@ -504,6 +504,10 @@ class MixtureOfExpertsConfig(MLPConfig):
     latent_projection_config: LatentProjectionConfig | None = None
     shared_expert_config: DenseMLPConfig | None = None
 
+    def __post_init__(self) -> None:
+        if self.shared_expert_config is not None and self.num_shared_experts == 0:
+            raise ValueError("shared_expert_config requires shared experts.")
+
     @property
     def mixture_size(self) -> int:
         return self.num_routed_experts + self.num_shared_experts

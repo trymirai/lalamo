@@ -10,16 +10,22 @@ from .attention import (
 )
 from .convolutions import SeparableCausalConv, SeparableCausalConvConfig
 from .deltanet import DeltaNet, DeltaNetConfig
+from .latent_attention import (
+    LatentAttentionProjection,
+    LatentAttentionProjectionConfig,
+)
 from .mamba import Mamba2, Mamba2Config
 from .short_conv import ShortConv, ShortConvConfig
 from .sparse_attention import (
+    GatedPooling,
+    GatedPoolingConfig,
+    IndexerQueryProjection,
+    IndexerQueryProjectionConfig,
     SparseAttention,
     SparseAttentionConfig,
     SparseAttentionIndexer,
     SparseAttentionIndexerConfig,
     SparseAttentionStateLayer,
-    WeightedSparseAttentionIndexer,
-    WeightedSparseAttentionIndexerConfig,
 )
 
 __all__ = [
@@ -27,8 +33,14 @@ __all__ = [
     "AttentionConfig",
     "DeltaNet",
     "DeltaNetConfig",
+    "GatedPooling",
+    "GatedPoolingConfig",
+    "IndexerQueryProjection",
+    "IndexerQueryProjectionConfig",
     "KeyValueConvConfig",
     "L2ClipConfig",
+    "LatentAttentionProjection",
+    "LatentAttentionProjectionConfig",
     "LogScalingConfig",
     "Mamba2",
     "Mamba2Config",
@@ -44,6 +56,4 @@ __all__ = [
     "SparseAttentionIndexerConfig",
     "SparseAttentionStateLayer",
     "StackedProjectionConfig",
-    "WeightedSparseAttentionIndexer",
-    "WeightedSparseAttentionIndexerConfig",
 ]

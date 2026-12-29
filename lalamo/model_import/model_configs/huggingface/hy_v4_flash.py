@@ -26,8 +26,13 @@ from lalamo.modules.mlp import (
 from lalamo.modules.normalization import NormalizationConfig, UpcastMode
 from lalamo.modules.rope import UnscaledRoPEConfig
 from lalamo.modules.token_mixer import TokenMixerConfig
-from lalamo.modules.token_mixers.attention import LatentAttentionConfig
-from lalamo.modules.token_mixers.sparse_attention import GatedIndexerConfig, SparseAttentionConfig
+from lalamo.modules.token_mixers.attention import AttentionConfig
+from lalamo.modules.token_mixers.latent_attention import LatentAttentionProjectionConfig
+from lalamo.modules.token_mixers.sparse_attention import (
+    GatedPoolingConfig,
+    SparseAttentionConfig,
+    SparseAttentionIndexerConfig,
+)
 from lalamo.modules.transformer import TransformerConfig
 from lalamo.modules.transformer_layer import SublayerConfig, TransformerLayerConfig
 from lalamo.weight_matrix import CompressionImplementation
@@ -75,6 +80,10 @@ class HFHyV4FlashTextConfig:
     use_mla: Literal[True]
     gated_mla: Literal[True]
     gating_type: Literal["elementwise"]
+    gate_lora_op: Literal["none"]
+    gate_groups: Literal[1]
+    o_lora_op: Literal["none"]
+    o_groups: Literal[1]
     learnable_sink: Literal[True]
     qk_norm: Literal[True]
     full_nope: Literal[False]
@@ -83,6 +92,7 @@ class HFHyV4FlashTextConfig:
     use_compressed_indexer: Literal[True]
     compressed_indexer_key_pooling: Literal["gated"]
     compressed_indexer_skip_fine_select: Literal[True]
+    compressed_indexer_reuse_fine_indexer: Literal[False]
     compressed_indexer_num_attention_heads: int
     compressed_indexer_head_dim: int
     compressed_indexer_compress_ratio: int
@@ -113,6 +123,7 @@ class HFHyV4FlashTextConfig:
     engram_pad_id: int
     engram_seed: int
     engram_fp8_embedding: Literal[False]
+    engram_isolate_fffd_namespace: Literal[False]
 
     def __post_init__(self) -> None:
         assert len(self.layer_types) == len(self.mlp_layer_types) == len(self.indexer_types) == self.num_hidden_layers
@@ -155,21 +166,23 @@ class HFHyV4FlashTextConfig:
                 latent_dim=self.routed_expert_hidden_size, linear_config=linear, norm_config=None
             ),
         )
-        indexer = GatedIndexerConfig(
-            projection_config=linear,
-            norm_config=norm,
+        indexer = SparseAttentionIndexerConfig(
+            query_norm_config=None,
+            key_norm_config=norm,
             num_heads=self.compressed_indexer_num_attention_heads,
             head_dim=self.compressed_indexer_head_dim,
             compression_ratio=self.compressed_indexer_compress_ratio,
-            block_budget=self.compressed_indexer_group_topk,
-            query_rank=self.q_lora_rank,
+            token_budget=self.compressed_indexer_group_topk * self.compressed_indexer_compress_ratio,
+            has_head_weights=True,
+            gated_pooling_config=GatedPoolingConfig(norm_config=norm, linear_config=linear),
+            keeps_current_block=True,
         )
 
         def layer_config(index: int) -> TransformerLayerConfig:
             layer_type = self.layer_types[index]
             is_sliding = layer_type == "sliding_attention"
             heads = self.swa_num_attention_heads if is_sliding else self.num_attention_heads
-            attention = LatentAttentionConfig(
+            attention = AttentionConfig(
                 qkvg_projection_config=linear,
                 out_projection_config=linear,
                 query_norm_config=None,
@@ -185,10 +198,13 @@ class HFHyV4FlashTextConfig:
                 has_qkvg_biases=self.attention_bias,
                 has_out_biases=self.attention_bias,
                 has_gate=self.gated_mla,
-                query_rank=self.q_lora_rank,
-                key_value_rank=self.kv_lora_rank,
-                rope_dim=self.qk_rope_head_dim,
-                latent_norm_config=norm,
+                latent_projection_config=LatentAttentionProjectionConfig(
+                    query_rank=self.q_lora_rank,
+                    key_value_rank=self.kv_lora_rank,
+                    rope_dim=self.qk_rope_head_dim,
+                    norm_config=norm,
+                    linear_config=linear,
+                ),
             )
             mixer: TokenMixerConfig = attention
             if not is_sliding:

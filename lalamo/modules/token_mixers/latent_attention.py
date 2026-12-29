@@ -1,57 +1,99 @@
-import equinox as eqx
+from dataclasses import dataclass
+
 from einops import rearrange, repeat
 from jax import numpy as jnp
 from jaxtyping import Array, Float
 
-from lalamo.module import Keychain
-from lalamo.modules.linear import Linear
-from lalamo.modules.normalization import Normalization
+from lalamo.initializer import Initializer
+from lalamo.module import Keychain, LalamoConfig, LalamoModule
+from lalamo.modules.linear import Linear, LinearConfig
+from lalamo.modules.normalization import Normalization, NormalizationConfig
 from lalamo.modules.utils import call_vmapped
 from lalamo.weight_matrix import MatmulConfig
 
-__all__ = ["LatentAttentionProjection", "rotary_first"]
+__all__ = ["LatentAttentionProjection", "LatentAttentionProjectionConfig", "rotary_first"]
+
+
+def split_rotary_pairs(channels: Float[Array, "*dims channels"]) -> Float[Array, "*dims channels"]:
+    return rearrange(channels, "... (pairs components) -> ... (components pairs)", components=2)
 
 
 def rotary_first(heads: Float[Array, "*dims channels"], rope_dim: int) -> Float[Array, "*dims channels"]:
     plain, rotary = jnp.split(heads, [heads.shape[-1] - rope_dim], axis=-1)
-    split_half = rearrange(rotary, "... (pairs components) -> ... (components pairs)", components=2)
-    return jnp.concatenate([split_half, plain], axis=-1)
+    return jnp.concatenate([split_rotary_pairs(rotary), plain], axis=-1)
 
 
-class LatentAttentionProjection(eqx.Module):
+@dataclass(frozen=True)
+class LatentAttentionProjectionConfig(LalamoConfig):
+    query_rank: int
+    key_value_rank: int
+    rope_dim: int
+    norm_config: NormalizationConfig
+    linear_config: LinearConfig
+
+    def init(
+        self, initializer: Initializer, num_heads: int, head_dim: int, indexer_query_dim: int
+    ) -> "LatentAttentionProjection":
+        query_dims = (num_heads * head_dim,)
+        if indexer_query_dim:
+            query_dims = (*query_dims, indexer_query_dim)
+        key_value_dim = num_heads * (2 * head_dim - self.rope_dim)
+        return LatentAttentionProjection(
+            config=self,
+            sharding_config=initializer.sharding_config,
+            query_norm=self.norm_config.init(initializer, self.query_rank),
+            key_value_norm=self.norm_config.init(initializer, self.key_value_rank),
+            query_projection=self.linear_config.init(initializer, self.query_rank, query_dims, has_biases=False),
+            key_value_projection=self.linear_config.init(
+                initializer, self.key_value_rank, (key_value_dim,), has_biases=False
+            ),
+        )
+
+
+class LatentAttentionProjection(LalamoModule[LatentAttentionProjectionConfig]):
     query_norm: Normalization
     key_value_norm: Normalization
-    query: Linear
-    key_value: Linear
+    query_projection: Linear
+    key_value_projection: Linear
 
     def __call__(
         self,
         projections: tuple[Float[Array, "tokens _"], ...],
         num_heads: int,
-        matmul_config: MatmulConfig,
+        forward_pass_config: MatmulConfig,
         *,
         keychain: Keychain,
     ) -> tuple[Float[Array, "tokens _"], ...]:
-        query, key_value, rotary_key, *indexer = projections
-        _, rope_dim = rotary_key.shape
+        query_latent, key_value_latent, rotary_keys, *indexer_keys = projections
         query_keychain, key_value_keychain = keychain.split()
-        query_latent = call_vmapped(self.query_norm, query)
-        (queries,) = call_vmapped(self.query, query_latent, forward_pass_config=matmul_config, keychain=query_keychain)
+        queries, *indexer_queries = call_vmapped(
+            self.query_projection,
+            call_vmapped(self.query_norm, query_latent),
+            forward_pass_config=forward_pass_config,
+            keychain=query_keychain,
+        )
         queries = rearrange(queries, "tokens (heads head_channels) -> tokens heads head_channels", heads=num_heads)
-        queries = rotary_first(queries, rope_dim)
-        (expanded,) = call_vmapped(
-            self.key_value,
-            call_vmapped(self.key_value_norm, key_value),
-            forward_pass_config=matmul_config,
+        queries = rotary_first(queries, self.config.rope_dim)
+        (keys_values,) = call_vmapped(
+            self.key_value_projection,
+            call_vmapped(self.key_value_norm, key_value_latent),
+            forward_pass_config=forward_pass_config,
             keychain=key_value_keychain,
         )
-        expanded = rearrange(expanded, "tokens (heads channels) -> tokens heads channels", heads=num_heads)
-        keys, values = jnp.split(expanded, [queries.shape[-1] - rope_dim], axis=-1)
-        shared = repeat(rotary_key, "tokens rotary -> tokens heads rotary", heads=num_heads)
-        keys = rotary_first(jnp.concatenate([keys, shared], axis=-1), rope_dim)
-        return (
-            rearrange(queries, "tokens heads head_channels -> tokens (heads head_channels)"),
-            rearrange(keys, "tokens heads head_channels -> tokens (heads head_channels)"),
-            rearrange(values, "tokens heads head_channels -> tokens (heads head_channels)"),
-            *(jnp.concatenate([query_latent, projection], axis=-1) for projection in indexer),
+        keys_values = rearrange(keys_values, "tokens (heads channels) -> tokens heads channels", heads=num_heads)
+        *_, head_dim = queries.shape
+        keys, values = jnp.split(keys_values, [head_dim - self.config.rope_dim], axis=-1)
+        shared_keys = repeat(
+            split_rotary_pairs(rotary_keys), "tokens channels -> tokens heads channels", heads=num_heads
         )
+        projected = (
+            rearrange(queries, "tokens heads head_channels -> tokens (heads head_channels)"),
+            rearrange(
+                jnp.concatenate([shared_keys, keys], axis=-1),
+                "tokens heads head_channels -> tokens (heads head_channels)",
+            ),
+            rearrange(values, "tokens heads head_channels -> tokens (heads head_channels)"),
+        )
+        if indexer_keys:
+            projected = (*projected, jnp.concatenate([*indexer_queries, *indexer_keys], axis=-1))
+        return projected

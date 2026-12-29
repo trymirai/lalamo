@@ -39,6 +39,16 @@ from .embedding import (
     UntiedEmbedding,
     UntiedEmbeddingConfig,
 )
+from .engram import (
+    Engram,
+    EngramConfig,
+    EngramState,
+)
+from .hyper_connection import (
+    HyperConnection,
+    HyperConnectionConfig,
+    HyperHead,
+)
 from .linear import Linear, LinearConfig
 from .mlp import (
     DenseMLP,
@@ -129,8 +139,14 @@ from .token_mixers import (
     AttentionConfig,
     DeltaNet,
     DeltaNetConfig,
+    GatedPooling,
+    GatedPoolingConfig,
+    IndexerQueryProjection,
+    IndexerQueryProjectionConfig,
     KeyValueConvConfig,
     L2ClipConfig,
+    LatentAttentionProjection,
+    LatentAttentionProjectionConfig,
     LogScalingConfig,
     Mamba2,
     Mamba2Config,
@@ -146,8 +162,6 @@ from .token_mixers import (
     SparseAttentionIndexerConfig,
     SparseAttentionStateLayer,
     StackedProjectionConfig,
-    WeightedSparseAttentionIndexer,
-    WeightedSparseAttentionIndexerConfig,
 )
 from .token_mixers.indexer_cache import DynamicIndexerCacheLayer, IndexerCacheLayer, StaticIndexerCacheLayer
 from .token_mixers.kv_cache import (
@@ -215,13 +229,23 @@ __all__ = [
     "EmbeddingBase",
     "EmbeddingConfig",
     "EmbeddingForwardPassConfig",
+    "Engram",
+    "EngramConfig",
+    "EngramState",
     "ForwardPassMode",
+    "GatedPooling",
+    "GatedPoolingConfig",
     "GatedResidualConfig",
     "GatedResidualConnection",
     "GatedResidualHead",
     "GatedStreamReader",
+    "HyperConnection",
+    "HyperConnectionConfig",
+    "HyperHead",
     "Identity",
     "IndexerCacheLayer",
+    "IndexerQueryProjection",
+    "IndexerQueryProjectionConfig",
     "KVCacheLayer",
     "KeyValueConvConfig",
     "KeyValueConvState",
@@ -230,6 +254,8 @@ __all__ = [
     "L2ClipConfig",
     "LalamoConfig",
     "LalamoModule",
+    "LatentAttentionProjection",
+    "LatentAttentionProjectionConfig",
     "LatentProjection",
     "LatentProjectionConfig",
     "Linear",
@@ -325,8 +351,6 @@ __all__ = [
     "WeaverBlock",
     "WeaverConfig",
     "WeaverPrefix",
-    "WeightedSparseAttentionIndexer",
-    "WeightedSparseAttentionIndexerConfig",
     "WideResidualConfig",
     "WideResidualConnection",
     "WideResidualHead",

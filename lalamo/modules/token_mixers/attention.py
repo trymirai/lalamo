@@ -35,7 +35,7 @@ from lalamo.modules.utils import call_vmapped, call_vmapped_twice
 
 from .convolutions import CausalConvResult, SeparableCausalConv, SeparableCausalConvConfig
 from .kv_cache import DynamicKVCacheLayer, KeyValueConvState, KVCacheLayer, PagedKVCacheLayer, StaticKVCacheLayer
-from .latent_attention import LatentAttentionProjection
+from .latent_attention import LatentAttentionProjection, LatentAttentionProjectionConfig
 
 __all__ = [
     "Attention",
@@ -43,7 +43,6 @@ __all__ = [
     "AttentionResult",
     "KeyValueConvConfig",
     "L2ClipConfig",
-    "LatentAttentionConfig",
     "LogScalingConfig",
     "ProjectionLayout",
     "RelativeBiasConfig",
@@ -253,8 +252,15 @@ class AttentionConfig(TokenMixerConfig):
     is_kv_sharing: bool = False
     log_scaling_config: LogScalingConfig | None = None
     stacked_projection_config: StackedProjectionConfig | None = None
+    latent_projection_config: LatentAttentionProjectionConfig | None = None
 
     def __post_init__(self) -> None:
+        if self.latent_projection_config is not None:
+            if self.stacked_projection_config is not None or self.is_kv_sharing or self.num_groups != self.num_heads:
+                raise ValueError("Latent projections require their own key and value for each query head.")
+            rope_dim = self.latent_projection_config.rope_dim
+            if rope_dim % 2 or rope_dim > self.head_dim:
+                raise ValueError("Rotary dimensions must form pairs and fit the attention head width.")
         if self.stacked_projection_config is not None and (
             not self.has_sinks or not self.has_gate or self.is_kv_sharing
         ):
@@ -264,14 +270,19 @@ class AttentionConfig(TokenMixerConfig):
 
     @property
     def supports_paged_decode(self) -> bool:
-        return self.stacked_projection_config is None and self.log_scaling_config is None
+        return (
+            self.stacked_projection_config is None
+            and self.latent_projection_config is None
+            and self.log_scaling_config is None
+        )
 
     def init(
         self,
         initializer: Initializer,
         model_dim: int,
         *,
-        fused_projection_dims: tuple[int, ...] = (),
+        indexer_query_dim: int = 0,
+        indexer_key_dim: int = 0,
     ) -> "Attention":
         if self.stacked_projection_config is not None:
             qkvg_dims, *key_value_dims = self.stacked_projection_config.output_dims(
@@ -281,56 +292,30 @@ class AttentionConfig(TokenMixerConfig):
             )
             return _init_attention(self, initializer, model_dim, qkvg_dims, tuple(key_value_dims))
         q_output_dim = self.num_heads * self.head_dim
-        if self.is_kv_sharing:
+        latent = self.latent_projection_config
+        indexer_dim = indexer_query_dim + indexer_key_dim
+        if latent is not None:
+            output_dims = (latent.query_rank, latent.key_value_rank, latent.rope_dim)
+            indexer_dim = indexer_key_dim
+        elif self.is_kv_sharing:
             output_dims = (q_output_dim,)
         else:
             output_dims = (
                 q_output_dim,
                 self.num_groups * self.head_dim,
                 self.num_groups * self.head_dim,
-                *fused_projection_dims,
             )
+        if indexer_dim:
+            output_dims = (*output_dims, indexer_dim)
         if self.has_gate:
             output_dims = (*output_dims, q_output_dim)
 
-        return _init_attention(self, initializer, model_dim, output_dims)
-
-
-@dataclass(frozen=True, kw_only=True)
-class LatentAttentionConfig(AttentionConfig):
-    query_rank: int
-    key_value_rank: int
-    rope_dim: int
-    latent_norm_config: NormalizationConfig
-
-    def __post_init__(self) -> None:
-        super().__post_init__()
-        if self.stacked_projection_config is not None or self.is_kv_sharing or self.num_groups != self.num_heads:
-            raise ValueError("Latent projections require their own key and value for each query head.")
-        if self.rope_dim % 2 or self.rope_dim > self.head_dim:
-            raise ValueError("Rotary dimensions must form pairs and fit the attention head width.")
-
-    @property
-    def supports_paged_decode(self) -> bool:
-        return False
-
-    def init(
-        self, initializer: Initializer, model_dim: int, *, fused_projection_dims: tuple[int, ...] = ()
-    ) -> "Attention":
-        linear = self.qkvg_projection_config
-        query_dim = self.num_heads * self.head_dim
-        key_value_dim = self.num_heads * (2 * self.head_dim - self.rope_dim)
-        output_dims = (self.query_rank, self.key_value_rank, self.rope_dim, *fused_projection_dims)
-        if self.has_gate:
-            output_dims = (*output_dims, query_dim)
+        attention = _init_attention(self, initializer, model_dim, output_dims)
+        if latent is None:
+            return attention
         return replace(
-            _init_attention(self, initializer, model_dim, output_dims),
-            latent_projection=LatentAttentionProjection(
-                query_norm=self.latent_norm_config.init(initializer, self.query_rank),
-                key_value_norm=self.latent_norm_config.init(initializer, self.key_value_rank),
-                query=linear.init(initializer, self.query_rank, (query_dim,), has_biases=False),
-                key_value=linear.init(initializer, self.key_value_rank, (key_value_dim,), has_biases=False),
-            ),
+            attention,
+            latent_projection=latent.init(initializer, self.num_heads, self.head_dim, indexer_query_dim),
         )
 
 
@@ -520,12 +505,14 @@ class Attention(TokenMixerBase[AttentionConfig, KVCacheLayer, Float[Array, "suff
         Float[Array, "tokens indexer_channels"] | None,
         Float[Array, "tokens heads*head_channels"] | None,
     ]:
-        qkvg_keychain, latent_keychain = keychain.split()
+        latent_keychain = keychain
+        if self.latent_projection is not None:
+            keychain, latent_keychain = keychain.split()
         projections = call_vmapped(
             self.qkvg_projection,
             inputs,
             forward_pass_config=forward_pass_config.matmul_config,
-            keychain=qkvg_keychain if self.latent_projection is not None else keychain,
+            keychain=keychain,
         )
         gate = projections[-1] if self.config.has_gate else None
         qkvi_projections = projections[:-1] if self.config.has_gate else projections

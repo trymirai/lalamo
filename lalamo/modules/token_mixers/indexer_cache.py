@@ -18,27 +18,31 @@ from lalamo.modules.utils import call_vmapped
 from lalamo.utils.sharding import ShardingConfig
 
 __all__ = [
-    "BlockCompression",
+    "BlockPooling",
     "DynamicIndexerCacheLayer",
     "IndexerCacheLayer",
     "StaticIndexerCacheLayer",
-    "compress_blocks",
+    "mean_pool",
 ]
 
 
-type BlockCompression = Callable[
-    [Float[Array, "blocks ratio head_channels"], PositionalEmbeddings, Normalization],
+type BlockPooling = Callable[
+    [Float[Array, "blocks ratio head_channels"]],
     Float[Array, "blocks head_channels"],
 ]
+
+
+def mean_pool(grouped_keys: Float[Array, "blocks ratio head_channels"]) -> Float[Array, "blocks head_channels"]:
+    return jnp.mean(grouped_keys.astype(jnp.float32), axis=1).astype(grouped_keys.dtype)
 
 
 def compress_blocks(
     grouped_keys: Float[Array, "blocks ratio head_channels"],
     block_start_embeddings: PositionalEmbeddings,
     key_norm: Normalization,
+    pool: BlockPooling,
 ) -> Float[Array, "blocks head_channels"]:
-    pooled_keys = jnp.mean(grouped_keys.astype(jnp.float32), axis=1).astype(grouped_keys.dtype)
-    return block_start_embeddings.apply(call_vmapped(key_norm, pooled_keys))
+    return block_start_embeddings.apply(call_vmapped(key_norm, pool(grouped_keys)))
 
 
 class IndexerCacheLayer(StateLayerBase):
@@ -101,16 +105,17 @@ class IndexerCacheLayer(StateLayerBase):
         key_norm: Normalization,
         block_positions: Int[Array, "blocks ratio"],
         *,
-        compress: BlockCompression = compress_blocks,
+        pool: BlockPooling = mean_pool,
     ) -> Float[Array, "blocks head_channels"]:
         history_keys, history_cosines, history_sines = self.histories(added_keys, positional_embeddings)
         first_history_position = self.num_tokens - (self.compression_ratio - 1)
         block_tokens = block_positions - first_history_position
         block_starts = block_tokens[:, 0]
-        return compress(
+        return compress_blocks(
             history_keys[block_tokens],
             PositionalEmbeddings(cosines=history_cosines[block_starts], sines=history_sines[block_starts]),
             key_norm,
+            pool,
         )
 
     def extend(
@@ -120,7 +125,7 @@ class IndexerCacheLayer(StateLayerBase):
         key_norm: Normalization,
         added_length: Int[Array, ""] | int | None = None,
         *,
-        compress: BlockCompression = compress_blocks,
+        pool: BlockPooling = mean_pool,
     ) -> Self:
         self.raise_if_batched()
         num_new_tokens, _ = added_keys.shape
@@ -139,10 +144,11 @@ class IndexerCacheLayer(StateLayerBase):
             )
             for history in histories
         )
-        rotated_keys = compress(
+        rotated_keys = compress_blocks(
             rearrange(block_keys, "(blocks ratio) head_channels -> blocks ratio head_channels", ratio=ratio),
             PositionalEmbeddings(cosines=block_cosines[::ratio], sines=block_sines[::ratio]),
             key_norm,
+            pool,
         )
 
         compressed_keys = self.compressed_keys_with_room_for(num_new_tokens)

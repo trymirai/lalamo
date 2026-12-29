@@ -13,7 +13,8 @@ from lalamo.modules.engram import Engram
 from lalamo.modules.hyper_connection import HyperConnection, HyperHead, StreamGates
 from lalamo.modules.mlp import MixtureOfExperts
 from lalamo.modules.token_mixers.attention import Attention
-from lalamo.modules.token_mixers.sparse_attention import GatedIndexer, SparseAttention
+from lalamo.modules.token_mixers.latent_attention import rotary_first
+from lalamo.modules.token_mixers.sparse_attention import SparseAttention
 from lalamo.modules.transformer_layer import Sublayer, TransformerLayer
 from lalamo.utils.parameter_path import ParameterPath
 from lalamo.utils.surgery import load_as, load_as_at
@@ -101,26 +102,24 @@ def load_hy_attention(
     latent = attention.latent_projection
     assert latent is not None
     linear = partial(load_linear, implementation=implementation)
-    indexer_sublayers = []
+    indexer_keys = indexer_queries = ()
     if isinstance(mixer, SparseAttention):
-        indexer_sublayers = [
-            "compressed_indexer.token_key_projection",
-            "compressed_indexer.head_weight_projection",
-        ]
+        indexer_keys = ("compressed_indexer.token_key_projection", "compressed_indexer.head_weight_projection")
+        indexer_queries = ("compressed_indexer.query_projection",)
     attention = replace(
         attention,
         qkvg_projection=linear(
             attention.qkvg_projection,
             weights,
             path,
-            ["q_a_proj", "kv_a_proj_with_mqa", *indexer_sublayers, "linear_gate"],
+            ["q_a_proj", "kv_a_proj_with_mqa", *indexer_keys, "linear_gate"],
         ),
         latent_projection=replace(
             latent,
             query_norm=load_rmsnorm(latent.query_norm, weights, path / "q_a_layernorm"),
             key_value_norm=load_rmsnorm(latent.key_value_norm, weights, path / "kv_a_layernorm"),
-            query=linear(latent.query, weights, path / "q_b_proj"),
-            key_value=linear(latent.key_value, weights, path / "kv_b_proj"),
+            query_projection=linear(latent.query_projection, weights, path, ["q_b_proj", *indexer_queries]),
+            key_value_projection=linear(latent.key_value_projection, weights, path / "kv_b_proj"),
         ),
         sinks=weights[path / "learnable_sink_param"],
         out_projection=linear(attention.out_projection, weights, path / "o_proj"),
@@ -129,20 +128,29 @@ def load_hy_attention(
         return attention
 
     indexer = mixer.indexer
-    assert isinstance(indexer, GatedIndexer)
+    pooling = indexer.gated_pooling
+    assert pooling is not None
     indexer_path = path / "compressed_indexer"
     return replace(
         mixer,
         attention=attention,
         indexer=replace(
             indexer,
-            query=linear(indexer.query, weights, indexer_path / "query_projection"),
-            token_key_norm=load_rmsnorm(indexer.token_key_norm, weights, indexer_path / "token_key_norm"),
-            value_gate=linear(
-                indexer.value_gate, weights, indexer_path, ["key_value_projection", "key_gate_projection"]
+            key_norm=replace(
+                indexer.key_norm,
+                scales=rotary_first(weights[indexer_path / "key_norm.weight"], latent.config.rope_dim),
             ),
-            position_bias=weights[indexer_path / "intra_group_ape"],
-            key_norm=load_rmsnorm(indexer.key_norm, weights, indexer_path / "key_norm"),
+            gated_pooling=replace(
+                pooling,
+                norm=load_rmsnorm(pooling.norm, weights, indexer_path / "token_key_norm"),
+                value_gate_projection=linear(
+                    pooling.value_gate_projection,
+                    weights,
+                    indexer_path,
+                    ["key_value_projection", "key_gate_projection"],
+                ),
+                position_bias=weights[indexer_path / "intra_group_ape"],
+            ),
         ),
     )
 
@@ -179,13 +187,14 @@ def load_hy_layer(
     mixer = layer.mixer.body
     assert isinstance(mixer, Attention | SparseAttention)
     attention = load_hy_attention(mixer, weights, path / "self_attn", implementation=implementation)
-    mlp_layer = layer.required_mlp
+    mlp_layer = layer.mlp
+    assert mlp_layer is not None
     mlp = load_mlp(
         mlp_layer.body, weights, path / "mlp", "up_proj", "gate_proj", "down_proj", implementation=implementation
     )
     post_norm = "mlp.combine_output_norm" if isinstance(mlp, MixtureOfExperts) else "mlp.post_fc2_norm"
     return load_as_at(
-        lambda m: (m.prologue, m.mixer, m.required_mlp),
+        lambda m: (m.prologue, m.mixer, m.mlp),
         layer,
         (
             prologue,

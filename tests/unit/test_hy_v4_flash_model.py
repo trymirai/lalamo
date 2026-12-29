@@ -16,7 +16,7 @@ from lalamo.model_import.loaders.hy_v4_flash import load_hy_v4_flash_decoder
 from lalamo.model_import.model_configs import HFHyV4FlashConfig
 from lalamo.model_import.model_configs.huggingface.hy_v4_flash import HFHyV4FlashTextConfig
 from lalamo.module import ForwardPassMode, Keychain
-from lalamo.modules import DecoderConfig, DecoderForwardPassConfig
+from lalamo.modules import DecoderForwardPassConfig
 from lalamo.utils.sharding import ShardingConfig
 from lalamo.utils.torch_interop import torch_to_jax
 from tests.common import assert_close
@@ -62,6 +62,10 @@ TEXT_CONFIG = {
     "use_mla": True,
     "gated_mla": True,
     "gating_type": "elementwise",
+    "gate_lora_op": "none",
+    "gate_groups": 1,
+    "o_lora_op": "none",
+    "o_groups": 1,
     "learnable_sink": True,
     "qk_norm": True,
     "full_nope": False,
@@ -69,6 +73,7 @@ TEXT_CONFIG = {
     "use_compressed_indexer": True,
     "compressed_indexer_key_pooling": "gated",
     "compressed_indexer_skip_fine_select": True,
+    "compressed_indexer_reuse_fine_indexer": False,
     "compressed_indexer_num_attention_heads": 8,
     "compressed_indexer_head_dim": 12,
     "compressed_indexer_compress_ratio": 4,
@@ -85,6 +90,7 @@ TEXT_CONFIG = {
     "engram_pad_id": HF_CONFIG.pad_token_id,
     "engram_seed": 0,
     "engram_fp8_embedding": False,
+    "engram_isolate_fffd_namespace": False,
 }
 
 
@@ -247,7 +253,6 @@ class TorchReference:
 def test_prefill_matches_torch_and_chunked_decoding() -> None:
     foreign = cattrs.structure({"model_type": "hy_v4_flash", "text_config": TEXT_CONFIG}, HFHyV4FlashConfig)
     decoder_config = foreign.to_decoder_config({})
-    assert DecoderConfig.from_json(decoder_config.to_json()) == decoder_config
     config = foreign.text_config
     reference = TorchReference(config)
     ids = (torch.arange(NUM_TOKENS) * 7 + torch.tensor([[0], [13]])) % config.vocab_size

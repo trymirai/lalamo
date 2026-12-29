@@ -327,13 +327,15 @@ class PreMixerMLPConfig(LalamoConfig):
         self, initializer: Initializer, residual_config: ResidualConfig, model_dim: int, hidden_dim: int
     ) -> "PreMixerMLP":
         return PreMixerMLP(
+            config=self,
+            sharding_config=initializer.sharding_config,
             residual_head=residual_config.init_head(initializer, model_dim),
             norm=self.norm_config.init(initializer, model_dim),
             body=self.body_config.init(initializer, model_dim, hidden_dim),
         )
 
 
-class PreMixerMLP[StreamT](eqx.Module):
+class PreMixerMLP[StreamT](LalamoModule[PreMixerMLPConfig]):
     residual_head: ResidualHeadBase[ResidualConfig, StreamT]
     norm: Normalization
     body: MLPBase
@@ -460,11 +462,6 @@ class TransformerLayer[StreamT, MixerInputT](LalamoModule[TransformerLayerConfig
     mlp: Sublayer[MLPBase, StreamT, Float[Array, "batch suffix_tokens channels"]] | None
     epilogue: tuple[StreamOpBase[StreamOpConfig, StreamT, StateLayerBase], ...]
     pre_mixer_mlp: PreMixerMLP[StreamT] | None
-
-    @property
-    def required_mlp(self) -> Sublayer[MLPBase, StreamT, Float[Array, "batch suffix_tokens channels"]]:
-        assert self.mlp is not None
-        return self.mlp
 
     @property
     def suffix_gather_stage(self) -> int:

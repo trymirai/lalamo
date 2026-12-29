@@ -1,5 +1,6 @@
 from collections.abc import Mapping
 from contextlib import ExitStack
+from dataclasses import replace
 from pathlib import Path
 
 import jax.numpy as jnp
@@ -12,7 +13,7 @@ from lalamo.model_import.model_configs.huggingface.dflash import HFDFlashConfig
 from lalamo.model_import.origins import LocalOrigin, WeightFormat
 from lalamo.modules.speculators.candidate_selector import CandidateSelector
 from lalamo.modules.speculators.dflash import DFlashDraftModel
-from lalamo.modules.transformer_layer import TransformerLayerConv
+from lalamo.modules.transformer_layer import TransformerLayer, TransformerLayerConv
 from lalamo.utils.parameter_path import ParameterPath
 from lalamo.utils.sharding import ShardingConfig
 from lalamo.utils.surgery import load_as_at
@@ -66,6 +67,27 @@ def load_dflash_sublayer_transform(
     )
 
 
+def load_dflash_layer_transforms(
+    module: TransformerLayer,
+    weights_dict: Mapping[str, Array],
+    path: ParameterPath,
+    *,
+    implementation: CompressionImplementation,
+) -> TransformerLayer:
+    assert module.mlp is not None
+    mixer_conv = load_dflash_sublayer_transform(
+        module.mixer.conv, weights_dict, path / "attention_conv", implementation=implementation
+    )
+    mlp_conv = load_dflash_sublayer_transform(
+        module.mlp.conv, weights_dict, path / "mlp_conv", implementation=implementation
+    )
+    return load_as_at(
+        lambda m: (m.mixer.conv, m.mlp),
+        module,
+        (mixer_conv, replace(module.mlp, conv=mlp_conv)),
+    )
+
+
 def load_dflash_draft_model(
     module: DFlashDraftModel,
     weights_dict: Mapping[str, Array],
@@ -99,24 +121,7 @@ def load_dflash_draft_model(
         for layer_index, layer in enumerate(module.layers)
     )
     layers = tuple(
-        load_as_at(
-            lambda layer: (layer.mixer.conv, layer.required_mlp.conv),
-            layer,
-            (
-                load_dflash_sublayer_transform(
-                    layer.mixer.conv,
-                    weights_dict,
-                    path / "layers" / layer_index / "attention_conv",
-                    implementation=implementation,
-                ),
-                load_dflash_sublayer_transform(
-                    layer.required_mlp.conv,
-                    weights_dict,
-                    path / "layers" / layer_index / "mlp_conv",
-                    implementation=implementation,
-                ),
-            ),
-        )
+        load_dflash_layer_transforms(layer, weights_dict, path / "layers" / layer_index, implementation=implementation)
         for layer_index, layer in enumerate(layers)
     )
     state_kv_projection = module.state_kv_projection_from_layers(layers)

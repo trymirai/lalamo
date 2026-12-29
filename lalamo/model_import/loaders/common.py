@@ -1,12 +1,9 @@
 from jaxtyping import Array, Float
 
-from lalamo.modules.linear import Linear
-from lalamo.utils.surgery import load_as_at
 from lalamo.weight_matrix import FullPrecisionMatrix, FullPrecisionSpec, ShapeDtypeMatrix, WeightMatrix
 
 __all__ = [
     "load_full_precision",
-    "load_linear_matrix",
 ]
 
 
@@ -24,7 +21,3 @@ def load_full_precision(
         sharding_config=template.sharding_config,
         is_sharded=template.is_sharded,
     )
-
-
-def load_linear_matrix(module: Linear, matrix: Array) -> Linear:
-    return load_as_at(lambda linear: (linear.weights,), module, (load_full_precision(module.weights, matrix),))
