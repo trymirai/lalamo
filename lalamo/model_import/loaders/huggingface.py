@@ -15,7 +15,7 @@ from lalamo.modules.classifier import Classifier
 from lalamo.modules.decoder import Decoder
 from lalamo.modules.embedding import TiedEmbedding, UntiedEmbedding
 from lalamo.modules.linear import Linear
-from lalamo.modules.mlp import DenseMLP, MixtureOfExperts, MLPBase
+from lalamo.modules.mlp import DenseMLP, LatentProjection, MixtureOfExperts, MLPBase
 from lalamo.modules.ngram_injection import NGramInjection, NGramInjectionConfig
 from lalamo.modules.normalization import Normalization
 from lalamo.modules.residual import (
@@ -40,7 +40,13 @@ from lalamo.weight_matrix import CompressionImplementation, EmbeddingMatrix, Lay
 
 from .common import load_full_precision
 
-__all__ = ["load_huggingface_decoder", "load_linear", "load_optional_rmsnorm", "load_rmsnorm"]
+__all__ = [
+    "load_huggingface_decoder",
+    "load_latent_projection",
+    "load_linear",
+    "load_optional_rmsnorm",
+    "load_rmsnorm",
+]
 
 
 AWQ_UINT4_REVERSE_ORDER = jnp.array([0, 4, 1, 5, 2, 6, 3, 7], dtype=jnp.int32)
@@ -484,6 +490,25 @@ def load_mlp(
     raise TypeError(f"Unsupported module type for loading: {type(module)}")
 
 
+def load_latent_projection(
+    module: LatentProjection,
+    weights_dict: Mapping[str, Array],
+    path: ParameterPath,
+    *,
+    implementation: CompressionImplementation = CompressionImplementation.INFERENCE,
+) -> LatentProjection:
+    return replace(
+        module,
+        down_projection=load_linear(
+            module.down_projection, weights_dict, path / "routed_expert_down_proj", implementation=implementation
+        ),
+        norm=load_optional_rmsnorm(module.norm, weights_dict, path / "routed_expert_norm"),
+        up_projection=load_linear(
+            module.up_projection, weights_dict, path / "routed_expert_up_proj", implementation=implementation
+        ),
+    )
+
+
 def load_moe(
     module: MixtureOfExperts,
     weights_dict: Mapping[str, Array],
@@ -558,6 +583,8 @@ def load_moe(
             if num_shared != 1:
                 raise ValueError("Single shared expert path found but num_shared_experts != 1.")
             shared_paths = (path / "shared_expert",)
+        elif num_shared == 1 and (path / "shared_experts" / "up_proj.weight") in weights_dict:
+            shared_paths = (path / "shared_experts",)
         elif (path / "shared_experts" / "0" / "up_proj.weight") in weights_dict:
             shared_paths = tuple(path / "shared_experts" / str(idx) for idx in range(num_shared))
         else:
@@ -653,12 +680,17 @@ def load_moe(
 
     expert_bias = None
     if module.expert_bias is not None:
-        expert_bias = weights_dict[path / "expert_bias"]
+        bias_name = "expert_bias" if path / "expert_bias" in weights_dict else "gate.e_score_correction_bias"
+        expert_bias = weights_dict[path / bias_name]
+
+    latent = module.latent_projection
+    if latent is not None:
+        latent = load_latent_projection(latent, weights_dict, path, implementation=implementation)
 
     return load_as_at(
-        lambda m: (m.router, m.routed_experts, m.shared_experts, m.gate, m.expert_bias),
+        lambda m: (m.router, m.routed_experts, m.shared_experts, m.gate, m.expert_bias, m.latent_projection),
         module,
-        (router, routed_experts, shared_experts, gate, expert_bias),
+        (router, routed_experts, shared_experts, gate, expert_bias, latent),
     )
 
 

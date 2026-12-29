@@ -35,6 +35,7 @@ from lalamo.modules.utils import call_vmapped, call_vmapped_twice
 
 from .convolutions import CausalConvResult, SeparableCausalConv, SeparableCausalConvConfig
 from .kv_cache import DynamicKVCacheLayer, KeyValueConvState, KVCacheLayer, PagedKVCacheLayer, StaticKVCacheLayer
+from .latent_attention import LatentAttentionProjection, LatentAttentionProjectionConfig
 
 __all__ = [
     "Attention",
@@ -185,7 +186,10 @@ class SparseMask(NamedTuple):
 
     def rows(self, kv_cache: KVCacheLayer) -> Int[Array, "dst_tokens selected_tokens"]:
         num_slots, _, _ = kv_cache.keys.shape
-        return jnp.where(self.positions >= 0, kv_cache.slots_for_positions(self.positions), num_slots)
+        rows = jnp.where(self.positions >= 0, kv_cache.slots_for_positions(self.positions), num_slots)
+        if kv_cache.has_sinks:
+            rows = jnp.pad(rows, ((0, 0), (1, 0)), constant_values=0)
+        return rows
 
 
 def sparse_attention_kernel(
@@ -248,8 +252,17 @@ class AttentionConfig(TokenMixerConfig):
     is_kv_sharing: bool = False
     log_scaling_config: LogScalingConfig | None = None
     stacked_projection_config: StackedProjectionConfig | None = None
+    latent_projection_config: LatentAttentionProjectionConfig | None = None
 
     def __post_init__(self) -> None:
+        if self.latent_projection_config is not None:
+            if self.stacked_projection_config is not None or self.is_kv_sharing or self.num_groups != self.num_heads:
+                raise ValueError("Latent projections require their own key and value for each query head.")
+            if self.has_qkvg_biases:
+                raise ValueError("Latent projections have no biases.")
+            rope_dim = self.latent_projection_config.rope_dim
+            if rope_dim % 2 or rope_dim > self.head_dim:
+                raise ValueError("Rotary dimensions must form pairs and fit the attention head width.")
         if self.stacked_projection_config is not None and (
             not self.has_sinks or not self.has_gate or self.is_kv_sharing
         ):
@@ -259,12 +272,19 @@ class AttentionConfig(TokenMixerConfig):
 
     @property
     def supports_paged_decode(self) -> bool:
-        return self.stacked_projection_config is None and self.log_scaling_config is None
+        return (
+            self.stacked_projection_config is None
+            and self.latent_projection_config is None
+            and self.log_scaling_config is None
+        )
 
     def init(
         self,
         initializer: Initializer,
         model_dim: int,
+        *,
+        indexer_query_dim: int = 0,
+        indexer_key_dim: int = 0,
     ) -> "Attention":
         if self.stacked_projection_config is not None:
             qkvg_dims, *key_value_dims = self.stacked_projection_config.output_dims(
@@ -274,7 +294,12 @@ class AttentionConfig(TokenMixerConfig):
             )
             return _init_attention(self, initializer, model_dim, qkvg_dims, tuple(key_value_dims))
         q_output_dim = self.num_heads * self.head_dim
-        if self.is_kv_sharing:
+        latent = self.latent_projection_config
+        indexer_dim = indexer_query_dim + indexer_key_dim
+        if latent is not None:
+            output_dims = (latent.query_rank, latent.key_value_rank, latent.rope_dim)
+            indexer_dim = indexer_key_dim
+        elif self.is_kv_sharing:
             output_dims = (q_output_dim,)
         else:
             output_dims = (
@@ -282,10 +307,18 @@ class AttentionConfig(TokenMixerConfig):
                 self.num_groups * self.head_dim,
                 self.num_groups * self.head_dim,
             )
+        if indexer_dim:
+            output_dims = (*output_dims, indexer_dim)
         if self.has_gate:
             output_dims = (*output_dims, q_output_dim)
 
-        return _init_attention(self, initializer, model_dim, output_dims)
+        attention = _init_attention(self, initializer, model_dim, output_dims)
+        if latent is None:
+            return attention
+        return replace(
+            attention,
+            latent_projection=latent.init(initializer, self.num_heads, self.head_dim, indexer_query_dim),
+        )
 
 
 def _init_attention(
@@ -381,6 +414,7 @@ class Attention(TokenMixerBase[AttentionConfig, KVCacheLayer, Float[Array, "suff
     key_value_projections: tuple[Linear, ...] = ()
     key_conv: SeparableCausalConv | None = None
     value_conv: SeparableCausalConv | None = None
+    latent_projection: LatentAttentionProjection | None = None
 
     @property
     def model_dim(self) -> int:
@@ -473,17 +507,27 @@ class Attention(TokenMixerBase[AttentionConfig, KVCacheLayer, Float[Array, "suff
         Float[Array, "tokens indexer_channels"] | None,
         Float[Array, "tokens heads*head_channels"] | None,
     ]:
+        latent_keychain = keychain
+        if self.latent_projection is not None:
+            keychain, latent_keychain = keychain.split()
         projections = call_vmapped(
             self.qkvg_projection,
             inputs,
             forward_pass_config=forward_pass_config.matmul_config,
             keychain=keychain,
         )
-        queries = self.prepare_query_heads(projections[0], positional_embeddings)
         gate = projections[-1] if self.config.has_gate else None
+        qkvi_projections = projections[:-1] if self.config.has_gate else projections
+        if self.latent_projection is not None:
+            qkvi_projections = self.latent_projection(
+                qkvi_projections,
+                self.config.num_heads,
+                forward_pass_config.matmul_config,
+                keychain=latent_keychain,
+            )
+        queries = self.prepare_query_heads(qkvi_projections[0], positional_embeddings)
         if self.config.is_kv_sharing:
             return queries, None, None, None, gate
-        qkvi_projections = projections[:-1] if self.config.has_gate else projections
         _, keys, values, *indexer = qkvi_projections
         indexer_projection = None
         if indexer:
@@ -710,8 +754,8 @@ class Attention(TokenMixerBase[AttentionConfig, KVCacheLayer, Float[Array, "suff
     ) -> AttentionResult:
         if sparse_mask is not None and attention_parent_indices is not None:
             raise ValueError("A sparse mask cannot be combined with tree attention.")
-        if sparse_mask is not None and (self.has_sinks or self.relative_profiles is not None):
-            raise ValueError("A sparse mask cannot be combined with attention sinks or relative biases.")
+        if sparse_mask is not None and self.relative_profiles is not None:
+            raise ValueError("A sparse mask cannot be combined with relative biases.")
         if attention_parent_indices is not None and (
             self.relative_profiles is not None or self.config.log_scaling_config is not None
         ):
@@ -740,7 +784,7 @@ class Attention(TokenMixerBase[AttentionConfig, KVCacheLayer, Float[Array, "suff
         else:
             position_scales = None
         queries = queries.astype(updated_state.keys.dtype)
-        if sparse_mask is not None:
+        if sparse_mask is not None and not self.has_sinks:
             attention_output = sparse_attention_kernel(
                 queries,
                 updated_state.keys,
@@ -751,7 +795,9 @@ class Attention(TokenMixerBase[AttentionConfig, KVCacheLayer, Float[Array, "suff
                 forward_pass_config=forward_pass_config,
             )
         else:
-            if attention_parent_indices is not None:
+            if sparse_mask is not None:
+                mask = sparse_rows_mask(sparse_mask.rows(updated_state), updated_state.keys.shape[0])
+            elif attention_parent_indices is not None:
                 mask = updated_state.tree_attention_mask(prefix_length, attention_parent_indices)
             else:
                 mask = updated_state.attention_mask(

@@ -391,8 +391,8 @@ class TransformerLayerConfig(LalamoConfig):
             sublayer.output_conv_config is not None for sublayer in (self.mixer, self.mlp) if sublayer is not None
         )
         mixer_config = self.mixer.body_config
-        is_paged = isinstance(mixer_config, SparseAttentionConfig) or (
-            isinstance(mixer_config, AttentionConfig) and mixer_config.supports_paged_decode
+        is_paged = (
+            isinstance(mixer_config, AttentionConfig | SparseAttentionConfig) and mixer_config.supports_paged_decode
         )
         if has_stateful_parts and is_paged:
             raise ValueError("Paged attention mixers support neither stateful stream ops nor output convolutions.")
@@ -495,6 +495,10 @@ class TransformerLayer[StreamT, MixerInputT](LalamoModule[TransformerLayerConfig
     ) -> TransformerLayerResult[StreamT, MixerInputT]:
         if return_suffix_tokens is not None and return_activation_trace:
             raise ValueError("return_suffix_tokens cannot be combined with return_activation_trace.")
+        if attention_parent_indices is not None and any(
+            op.config.is_stateful for op in (*self.prologue, *self.epilogue)
+        ):
+            raise ValueError("Stateful stream ops do not support tree attention.")
         mixer_keychain, mlp_keychain, stream_op_keychain = keychain.split(3)
         num_stream_ops = len(self.prologue) + len(self.epilogue)
         if num_stream_ops > 0:

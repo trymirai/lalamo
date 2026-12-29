@@ -27,13 +27,15 @@ __all__ = [
     "NGramInjectionConfig",
     "NGramInjectionState",
     "multiply_limbs",
+    "ngram_bucket_ids",
+    "ngram_table_for_export",
     "remainder_of_limbs",
 ]
 
 
 # N-gram tables are always exported as interleaved rows, so uzu can read a row in one go. The returned
 # `HybridMatrix` is interleaved too: its `quantized` is an `InterleavedRowsMatrix`.
-def _ngram_table_for_export(table: EmbeddingMatrix) -> InterleavedRowsMatrix | HybridMatrix:
+def ngram_table_for_export(table: EmbeddingMatrix) -> InterleavedRowsMatrix | HybridMatrix:
     match table:
         case InterleavedRowsMatrix() | HybridMatrix(quantized=InterleavedRowsMatrix()):
             return table
@@ -114,11 +116,6 @@ class NGramHashConfig(LalamoConfig):
     def num_rows(self) -> int:
         return sum(self.head_vocab_sizes)
 
-    @property
-    def head_offsets(self) -> tuple[int, ...]:
-        *offsets, _ = accumulate(self.head_vocab_sizes, initial=0)
-        return tuple(offsets)
-
     def max_product_bits(self, multiplier: int) -> int:
         return ((self.token_vocab_size - 1) * multiplier).bit_length()
 
@@ -126,7 +123,6 @@ class NGramHashConfig(LalamoConfig):
         (num_tokens,) = tokens.shape
         limb_bits = 32 - (self.token_vocab_size - 1).bit_length()
         num_limbs = math.ceil(max(map(self.max_product_bits, self.multipliers)) / limb_bits)
-        chunk_bits = 32 - max(self.head_vocab_sizes).bit_length()
 
         positions = jnp.arange(num_tokens, dtype=jnp.int32)
         eos_positions = jnp.where(tokens == self.eos_token_id, positions, -1)
@@ -144,19 +140,27 @@ class NGramHashConfig(LalamoConfig):
                 self.eos_token_id,
             )
             product_limbs.append(multiply_limbs(shifted_tokens.astype(jnp.uint32), multiplier, limb_bits, num_limbs))
-        _, *mixed_limbs_per_order = accumulate(product_limbs, jnp.bitwise_xor)
+        return ngram_bucket_ids(product_limbs, limb_bits, self.head_vocab_sizes, self.heads_per_ngram)
 
-        head_ids = []
-        for order_index, mixed_limbs in enumerate(mixed_limbs_per_order):
-            heads = slice(order_index * self.heads_per_ngram, (order_index + 1) * self.heads_per_ngram)
-            remainders = remainder_of_limbs(
-                mixed_limbs,
-                jnp.asarray(self.head_vocab_sizes[heads], dtype=jnp.uint32),
-                limb_bits,
-                chunk_bits,
+
+def ngram_bucket_ids(
+    product_limbs: list[UInt[Array, "*tokens limbs"]],
+    limb_bits: int,
+    head_vocab_sizes: tuple[int, ...],
+    heads_per_ngram: int,
+) -> UInt32[Array, "*tokens heads"]:
+    chunk_bits = 32 - max(head_vocab_sizes).bit_length()
+    _, *mixed_limbs_per_order = accumulate(product_limbs, jnp.bitwise_xor)
+    head_ids = []
+    for order_index, mixed_limbs in enumerate(mixed_limbs_per_order):
+        heads = slice(order_index * heads_per_ngram, (order_index + 1) * heads_per_ngram)
+        head_ids.append(
+            remainder_of_limbs(
+                mixed_limbs, jnp.asarray(head_vocab_sizes[heads], dtype=jnp.uint32), limb_bits, chunk_bits
             )
-            head_ids.append(remainders + jnp.asarray(self.head_offsets[heads], dtype=jnp.uint32))
-        return jnp.concatenate(head_ids, axis=-1)
+        )
+    *offsets, _ = accumulate(head_vocab_sizes, initial=0)
+    return jnp.concatenate(head_ids, axis=-1) + jnp.asarray(offsets, dtype=jnp.uint32)
 
 
 class NGramInjectionState(StateLayerBase):
@@ -234,7 +238,7 @@ class NGramInjection(
     conv: SeparableCausalConv
 
     def export(self) -> ExportResults:
-        return Exportable.export(replace(self, ngram_embedding=_ngram_table_for_export(self.ngram_embedding)))
+        return Exportable.export(replace(self, ngram_embedding=ngram_table_for_export(self.ngram_embedding)))
 
     def __call__(
         self,

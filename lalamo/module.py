@@ -56,8 +56,8 @@ def _cast_dtype(
     value: "Array | WeightMatrix | None",
     dtype: DTypeLike,
 ) -> "Array | WeightMatrix | None":
-    if value is None:
-        return None
+    if value is None or jnp.issubdtype(value.dtype, jnp.integer):
+        return value
     return value.astype(dtype)
 
 

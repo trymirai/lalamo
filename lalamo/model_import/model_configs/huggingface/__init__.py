@@ -6,6 +6,7 @@ from .gemma3 import HFGemma3Config, HFGemma3TextConfig
 from .gemma4 import HFGemma4Config
 from .gpt_oss import HFGPTOssConfig
 from .granite import HFGraniteConfig
+from .hy_v4_flash import HFHyV4FlashConfig
 from .inkling2_loop import HFInkling2LoopConfig
 from .lfm2 import HFLFM2Config
 from .lfm2_moe import HFLFM2MoeConfig
@@ -34,6 +35,7 @@ __all__ = [
     "HFGemma3TextConfig",
     "HFGemma4Config",
     "HFGraniteConfig",
+    "HFHyV4FlashConfig",
     "HFInkling2LoopConfig",
     "HFLFM2Config",
     "HFLFM2MoeConfig",
