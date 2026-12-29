@@ -140,7 +140,7 @@ class HFHyV4FlashTextConfig:
             raise ValueError("Expected n-gram vocabulary sizes for exactly the Engram layers.")
         if not all(1 <= layer_id <= self.num_hidden_layers for layer_id in self.engram_layer_ids):
             raise ValueError(f"Engram layers {self.engram_layer_ids} are outside the model.")
-        if self.engram_n_embed_per_ngram % self.engram_n_head_per_ngram != 0:
+        if self.engram_n_head_per_ngram < 1 or self.engram_n_embed_per_ngram % self.engram_n_head_per_ngram != 0:
             raise ValueError("The n-gram embedding must split evenly into heads.")
         for orders in self.engram_layer_head_vocab_sizes.values():
             if any(len(sizes) != self.engram_n_head_per_ngram for sizes in orders):

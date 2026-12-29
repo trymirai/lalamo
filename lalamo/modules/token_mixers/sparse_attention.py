@@ -132,6 +132,8 @@ class SparseAttentionIndexerConfig(LalamoConfig):
     keeps_current_block: bool = False
 
     def __post_init__(self) -> None:
+        if self.compression_ratio < 1:
+            raise ValueError(f"compression_ratio must be positive, got {self.compression_ratio}.")
         if self.token_budget % self.compression_ratio != 0:
             raise ValueError(
                 f"token_budget ({self.token_budget}) must be divisible by"
