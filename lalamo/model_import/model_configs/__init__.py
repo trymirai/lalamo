@@ -22,6 +22,7 @@ from .huggingface import (
     HFQwen38FlashNextConfig,
     HFSmolLM3Config,
 )
+from .nemo_chonk import NemoChonkConfig
 
 __all__ = [
     "ForeignClassifierConfig",
@@ -49,4 +50,5 @@ __all__ = [
     "HFQwen35Config",
     "HFQwen38FlashNextConfig",
     "HFSmolLM3Config",
+    "NemoChonkConfig",
 ]

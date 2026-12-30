@@ -243,9 +243,11 @@ def load_decoder_layer(
             post_norm_config=None,
         ),
     )
+    layer = layer_config.init(initializer, residual_config, HIDDEN_SIZE, EXPERT_HIDDEN_DIM)
+    assert layer.mlp is not None
     return load_as_at(
-        lambda m: (m.prologue, m.mixer.connection, m.mixer.body, m.mlp.connection, m.mlp.body),
-        layer_config.init(initializer, residual_config, HIDDEN_SIZE, EXPERT_HIDDEN_DIM),
+        lambda m: (m.prologue, m.mixer.connection, m.mixer.body, m.mlp),
+        layer,
         (
             prologue,
             load_gated_residual_connection(
@@ -259,18 +261,24 @@ def load_decoder_layer(
                 ParameterPath("linear_attn"),
                 permute_conv=False,
             ),
-            load_gated_residual_connection(
-                residual_config.init_connection(initializer, HIDDEN_SIZE, None),
-                weights,
-                ParameterPath("mlp_hyper_connection"),
-            ),
-            load_mlp(
-                moe_config.init(initializer, HIDDEN_SIZE, EXPERT_HIDDEN_DIM),
-                weights,
-                ParameterPath("mlp"),
-                "up_proj",
-                "gate_proj",
-                "down_proj",
+            load_as_at(
+                lambda m: (m.connection, m.body),
+                layer.mlp,
+                (
+                    load_gated_residual_connection(
+                        residual_config.init_connection(initializer, HIDDEN_SIZE, None),
+                        weights,
+                        ParameterPath("mlp_hyper_connection"),
+                    ),
+                    load_mlp(
+                        moe_config.init(initializer, HIDDEN_SIZE, EXPERT_HIDDEN_DIM),
+                        weights,
+                        ParameterPath("mlp"),
+                        "up_proj",
+                        "gate_proj",
+                        "down_proj",
+                    ),
+                ),
             ),
         ),
     )

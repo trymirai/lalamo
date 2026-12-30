@@ -4,6 +4,7 @@ import re
 import shutil
 import tempfile
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -281,7 +282,7 @@ def load_transformer_block(
         layer_scale_weights = weights_dict.get(layer_scale_path, None)
         post_mixer_norm = None
 
-        assert isinstance(module.mixer.body, Attention)
+        assert isinstance(module.mixer.body, Attention) and module.mlp is not None
         attention = load_attention_local(
             attn_module=module.mixer.body,
             weights_dict=weights_dict,
@@ -293,7 +294,6 @@ def load_transformer_block(
 
         layer_scale_path = path / "ffn_layer_scale" / "gamma"
         layer_scale_weights = weights_dict.get(layer_scale_path, None)
-        post_mlp_norm = None
 
         mlp = load_mlp(
             module=module.mlp.body,
@@ -310,18 +310,14 @@ def load_transformer_block(
                 m.mixer.pre_norm,
                 m.mixer.body,
                 m.mixer.post_norm,
-                m.mlp.pre_norm,
-                m.mlp.body,
-                m.mlp.post_norm,
+                m.mlp,
             ),
             module,
             (
                 pre_mixer_norm,
                 attention,
                 post_mixer_norm,
-                pre_mlp_norm,
-                mlp,
-                post_mlp_norm,
+                replace(module.mlp, pre_norm=pre_mlp_norm, body=mlp, post_norm=None),
             ),
         )
 

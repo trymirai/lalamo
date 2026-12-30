@@ -18,7 +18,7 @@ from .huggingface import load_linear
 __all__ = ["load_inkling_vision_encoder", "load_muse_glimmer_vision_encoder", "load_qwen3_5_vision_encoder"]
 
 
-def _load_layer_norm(module: Normalization, weights_dict: Mapping[str, Array], path: ParameterPath) -> Normalization:
+def load_layer_norm(module: Normalization, weights_dict: Mapping[str, Array], path: ParameterPath) -> Normalization:
     return load_as_at(
         lambda m: (m.scales, m.biases),
         module,
@@ -54,13 +54,13 @@ def _load_layer(
 ) -> VisionLayer:
     return replace(
         module,
-        pre_attention_norm=_load_layer_norm(module.pre_attention_norm, weights_dict, path / "norm1"),
+        pre_attention_norm=load_layer_norm(module.pre_attention_norm, weights_dict, path / "norm1"),
         attention=replace(
             module.attention,
             qkvg_projection=qkv,
             out_projection=load_linear(module.attention.out_projection, weights_dict, path / "attn.proj"),
         ),
-        pre_mlp_norm=_load_layer_norm(module.pre_mlp_norm, weights_dict, path / "norm2"),
+        pre_mlp_norm=load_layer_norm(module.pre_mlp_norm, weights_dict, path / "norm2"),
         mlp=mlp,
     )
 
@@ -105,7 +105,7 @@ def load_qwen3_5_vision_encoder(
             _load_patch_embedding(module.patch_embedding, weights_dict, path / "patch_embed.proj"),
             weights_dict[path / "pos_embed.weight"],
             tuple(load_layer(index, layer) for index, layer in enumerate(module.layers)),
-            _load_layer_norm(module.merger_norm, weights_dict, path / "merger.norm"),
+            load_layer_norm(module.merger_norm, weights_dict, path / "merger.norm"),
             _load_mlp(module.merger_mlp, weights_dict, path / "merger.linear_fc1", path / "merger.linear_fc2"),
         ),
     )
@@ -146,10 +146,10 @@ def load_inkling_vision_encoder(module: VisionEncoder, weights: Mapping[str, Arr
             ),
             layer,
             (
-                _load_layer_norm(layer.pre_attention_norm, weights, path / "ln_1"),
+                load_layer_norm(layer.pre_attention_norm, weights, path / "ln_1"),
                 _load_rotated_qkv(layer.attention.qkvg_projection, weights, attention, rows),
                 load_scaled(layer.attention.out_projection, attention / "out_proj", weights[path / "ls_1.gamma"]),
-                _load_layer_norm(layer.pre_mlp_norm, weights, path / "ln_2"),
+                load_layer_norm(layer.pre_mlp_norm, weights, path / "ln_2"),
                 load_linear(layer.mlp.up_projection, weights, path / "mlp.c_fc"),
                 load_scaled(layer.mlp.down_projection, path / "mlp.c_proj", weights[path / "ls_2.gamma"]),
             ),
@@ -176,7 +176,7 @@ def load_inkling_vision_encoder(module: VisionEncoder, weights: Mapping[str, Arr
             load_linear(module.patch_embedding, {patch / "weight": patch_weights}, patch),
             weights[backbone / "embeddings.position_embedding"],
             class_embedding,
-            _load_layer_norm(module.pre_encoder_norm, weights, backbone / "ln_pre"),
+            load_layer_norm(module.pre_encoder_norm, weights, backbone / "ln_pre"),
             tuple(load_layer(index, layer) for index, layer in enumerate(module.layers)),
             _load_mlp(module.merger_mlp, weights, visual / "proj_in", visual / "proj_out"),
         ),
@@ -218,9 +218,9 @@ def load_muse_glimmer_vision_encoder(module: VisionEncoder, weights_dict: Mappin
         module,
         patch_embedding=load_linear(module.patch_embedding, {patch / "weight": patch_weights}, patch),
         position_embedding=replace(module.position_embedding, table=load_as(module.position_embedding.table, table)),
-        pre_encoder_norm=_load_layer_norm(module.pre_encoder_norm, weights_dict, tower / "ln_pre"),
+        pre_encoder_norm=load_layer_norm(module.pre_encoder_norm, weights_dict, tower / "ln_pre"),
         layers=tuple(load_layer(index, layer) for index, layer in enumerate(module.layers)),
-        merger_norm=_load_layer_norm(module.merger_norm, weights_dict, tower / "ln_post"),
+        merger_norm=load_layer_norm(module.merger_norm, weights_dict, tower / "ln_post"),
         merger_mlp=_load_mlp(module.merger_mlp, adapter, up, down),
         projection=replace(module.projection, linear=linear),
     )

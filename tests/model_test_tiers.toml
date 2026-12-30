@@ -47,6 +47,7 @@ standard = [
   "microsoft/Phi-4-mini-instruct",
 ]
 extra = [
+  "mistralai/NemoChonk-Nano-95B-A7B-Preview",
   "Qwen/Qwen3.8-Flash-Next",
   "Qwen/Qwen4-35B-A3B",
   "thinkingmachines/Inkling-2-Mini",

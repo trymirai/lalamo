@@ -1,6 +1,6 @@
 from lalamo.module import ForwardPassMode, Keychain, KeychainBroadcastMode, LalamoConfig, LalamoModule
 
-from .activations import GELU, Activation, Identity, Sigmoid, SiLU
+from .activations import GELU, Activation, Identity, Sigmoid, SiLU, SquaredReLU
 from .attention_residual import (
     AttnResQKVReadConfig,
     AttnResReadConfig,
@@ -43,6 +43,8 @@ from .linear import Linear, LinearConfig
 from .mlp import (
     DenseMLP,
     DenseMLPConfig,
+    LatentProjection,
+    LatentProjectionConfig,
     MixtureOfExperts,
     MixtureOfExpertsConfig,
     MLPBase,
@@ -76,6 +78,9 @@ from .residual import (
     ResidualConfig,
     ResidualConnectionBase,
     ResidualHeadBase,
+    WideResidualConfig,
+    WideResidualConnection,
+    WideResidualHead,
 )
 from .rope import (
     LinearScalingRoPEConfig,
@@ -125,6 +130,8 @@ from .token_mixers import (
     AttentionConfig,
     DeltaNet,
     DeltaNetConfig,
+    IndexerQueryProjection,
+    IndexerQueryProjectionConfig,
     KeyValueConvConfig,
     L2ClipConfig,
     LogScalingConfig,
@@ -217,6 +224,8 @@ __all__ = [
     "GatedStreamReader",
     "Identity",
     "IndexerCacheLayer",
+    "IndexerQueryProjection",
+    "IndexerQueryProjectionConfig",
     "KVCacheLayer",
     "KeyValueConvConfig",
     "KeyValueConvState",
@@ -225,6 +234,8 @@ __all__ = [
     "L2ClipConfig",
     "LalamoConfig",
     "LalamoModule",
+    "LatentProjection",
+    "LatentProjectionConfig",
     "Linear",
     "LinearConfig",
     "LinearScalingRoPEConfig",
@@ -282,6 +293,7 @@ __all__ = [
     "SparseAttentionStateLayer",
     "Speculator",
     "SpeculatorConfig",
+    "SquaredReLU",
     "StackedProjectionConfig",
     "State",
     "StateLayerBase",
@@ -317,6 +329,9 @@ __all__ = [
     "WeaverBlock",
     "WeaverConfig",
     "WeaverPrefix",
+    "WideResidualConfig",
+    "WideResidualConnection",
+    "WideResidualHead",
     "YARNRoPEConfig",
     "build_tree_attention_mask",
     "tree_ancestor_mask",

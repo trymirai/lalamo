@@ -372,6 +372,7 @@ def test_convert_muse_glimmer_speculator(
 
         (layer,) = model.layers
         assert isinstance(layer.mixer.body, Attention)
+        assert layer.mlp is not None
         assert isinstance(layer.mlp.body, DenseMLP)
         assert not layer.mixer.body.config.is_causal
         assert layer.mixer.body.config.sliding_window_size == 32
@@ -486,6 +487,7 @@ def _classifier_weights(classifier: Classifier) -> Mapping[str, Array]:
     assert isinstance(classifier.embedding, TiedEmbedding)
     layer = classifier.transformer.layers[0]
     attention = layer.mixer.body
+    assert layer.mlp is not None
     mlp = layer.mlp.body
     pre_mlp_norm = layer.mlp.pre_norm
     output_norm = classifier.transformer.output_norm

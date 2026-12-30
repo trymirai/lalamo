@@ -1,6 +1,10 @@
-from lalamo.model_import.model_configs import HFMistralConfig
+from frozendict import frozendict
+
+from lalamo.model_import.model_configs import HFMistralConfig, NemoChonkConfig
 from lalamo.model_import.model_spec import ConfigMap, FileSpec, JSONFieldSpec, LanguageModelSpec
 from lalamo.model_import.origins import HuggingFaceOrigin
+from lalamo.models.chat_codec import ReasoningConfig, ReasoningEffort, ResponseFormat
+from lalamo.models.language_model import GenerationConfig
 
 __all__ = ["MISTRAL_MODELS"]
 
@@ -46,4 +50,35 @@ DEVSTRAL = [
 ]
 
 
-MISTRAL_MODELS = CODESTRAL + DEVSTRAL
+NEMO_CHONK_TOKENIZER_REPO = "trymirai/NemoChonk-Nano-95B-A7B-Preview-S"
+
+NEMO_CHONK = [
+    LanguageModelSpec(
+        vendor="Mistral",
+        family="NemoChonk",
+        name="NemoChonk-Nano-95B-A7B-Preview",
+        size="95B",
+        origin=HuggingFaceOrigin(repo="mistralai/NemoChonk-Nano-95B-A7B-Preview"),
+        config_type=NemoChonkConfig,
+        configs=ConfigMap(
+            model_config=FileSpec("params.json"),
+            tokenizer=FileSpec(repo=NEMO_CHONK_TOKENIZER_REPO, filename="tokenizer.json"),
+            tokenizer_config=FileSpec(repo=NEMO_CHONK_TOKENIZER_REPO, filename="tokenizer_config.json"),
+            generation_config=GenerationConfig(temperature=1.0, min_p=0.005),
+        ),
+        response_format=ResponseFormat(
+            reasoning_pattern=r"\[THINK\](?P<chain_of_thought>.*?)(?:\[/THINK\]\s*(?P<response>.*))?\Z",
+            prefixes=("[THINK]",),
+        ),
+        reasoning_config=ReasoningConfig(
+            default_reasoning_effort=ReasoningEffort.HIGH,
+            field_name="reasoning_effort",
+            reasoning_effort_to_field_value=frozendict(
+                {ReasoningEffort.LOW: "low", ReasoningEffort.HIGH: "high", ReasoningEffort.XHIGH: "max"}
+            ),
+        ),
+    ),
+]
+
+
+MISTRAL_MODELS = CODESTRAL + DEVSTRAL + NEMO_CHONK

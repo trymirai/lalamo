@@ -13,6 +13,8 @@ from .deltanet import DeltaNet, DeltaNetConfig
 from .mamba import Mamba2, Mamba2Config
 from .short_conv import ShortConv, ShortConvConfig
 from .sparse_attention import (
+    IndexerQueryProjection,
+    IndexerQueryProjectionConfig,
     SparseAttention,
     SparseAttentionConfig,
     SparseAttentionIndexer,
@@ -25,6 +27,8 @@ __all__ = [
     "AttentionConfig",
     "DeltaNet",
     "DeltaNetConfig",
+    "IndexerQueryProjection",
+    "IndexerQueryProjectionConfig",
     "KeyValueConvConfig",
     "L2ClipConfig",
     "LogScalingConfig",

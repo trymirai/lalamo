@@ -307,6 +307,7 @@ class ModelTracer[ArrayT, LayerT, RMSNormT, AttentionT, MlpT]:
                 f"Layer {layer_index} Post Attention RMSNorm",
             )
 
+        assert activation_trace.mlp is not None
         ref_pre_mlp_norm = self.layer_pre_mlp_norm(ref_layer)
         self.match_rmsnorm(
             activation_trace.mlp.inputs,
