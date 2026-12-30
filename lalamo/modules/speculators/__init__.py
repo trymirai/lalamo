@@ -15,6 +15,7 @@ from .dflash import (
     DFlashDraftState,
     DFlashSpeculator,
     DFlashSpeculatorConfig,
+    DFlashTargetFeatureSource,
 )
 from .dspark import (
     DSpark,
@@ -41,6 +42,7 @@ __all__ = [
     "DFlashDraftState",
     "DFlashSpeculator",
     "DFlashSpeculatorConfig",
+    "DFlashTargetFeatureSource",
     "DSpark",
     "DSparkConfig",
     "MarkovHeadType",

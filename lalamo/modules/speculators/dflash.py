@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Self
 
 import equinox as eqx
@@ -26,6 +27,7 @@ __all__ = [
     "DFlashDraftConfig",
     "DFlashDraftModel",
     "DFlashDraftState",
+    "DFlashTargetFeatureSource",
 ]
 
 
@@ -43,12 +45,18 @@ def _layer_attention(layer: TransformerLayer) -> Attention:
     return mixer
 
 
+class DFlashTargetFeatureSource(StrEnum):
+    LAYER_OUTPUT = "layer_output"
+    GR_READ = "gr_read"
+
+
 @dataclass(frozen=True)
 class DFlashDraftConfig(LalamoConfig):
     model_dim: int
     hidden_dim: int
     block_size: int
     mask_token_id: int
+    target_feature_source: DFlashTargetFeatureSource
     target_layer_ids: tuple[int, ...]
     num_target_layers: int
     vocab_size: int
