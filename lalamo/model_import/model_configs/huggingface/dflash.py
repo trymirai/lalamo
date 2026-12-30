@@ -12,7 +12,7 @@ from lalamo.modules.mlp import DenseMLPConfig
 from lalamo.modules.normalization import NormalizationConfig, UpcastMode
 from lalamo.modules.rope import RoPEConfig, UnscaledRoPEConfig, YARNRoPEConfig
 from lalamo.modules.speculators.candidate_selector import CandidateSelectorConfig
-from lalamo.modules.speculators.dflash import DFlashDraftConfig
+from lalamo.modules.speculators.dflash import DFlashDraftConfig, DFlashTargetFeatureSource
 from lalamo.modules.token_mixers.attention import AttentionConfig
 from lalamo.modules.token_mixers.convolutions import SeparableCausalConvConfig
 from lalamo.modules.transformer_layer import SublayerConfig, TransformerLayerConfig, TransformerLayerConvConfig
@@ -293,6 +293,7 @@ class HFDFlashConfig:
             hidden_dim=self.intermediate_size,
             block_size=self.block_size,
             mask_token_id=self.dflash_config.mask_token_id,
+            target_feature_source=DFlashTargetFeatureSource.LAYER_OUTPUT,
             target_layer_ids=self.dflash_config.target_layer_ids,
             num_target_layers=self.num_target_layers,
             vocab_size=self.vocab_size,
