@@ -248,6 +248,39 @@ def test_requests_match_dense_generation_after_slot_and_prefix_reuse(recurrent_m
             )
 
 
+def test_batched_prefill_with_one_token_head_preserves_shorter_prompt_state(
+    recurrent_model: LanguageModel,
+) -> None:
+    engine = ContinuousBatchingEngine.init(
+        recurrent_model,
+        ContinuousBatchingConfig(slot_count=2, max_context_length=32, prefill_batch_size=2),
+    )
+    prompts = [tuple(range(1, 10)), tuple(range(2, 7))]
+    budget = 5
+    events: list[list[TokenEvent]] = [[], []]
+    generation = GenerationConfig(temperature=0.0)
+    for prompt, received in zip(prompts, events, strict=True):
+        engine.submit(prompt, budget, generation, 0, return_logprobs=True, on_events=received.extend)
+    _run(engine)
+    for prompt, received in zip(prompts, events, strict=True):
+        assert received[-1] == SequenceFinished(FinishReason.LENGTH, budget)
+        expected = recurrent_model.stream_tokens(
+            jnp.asarray(prompt, dtype=jnp.int32),
+            generation,
+            budget,
+            keychain=Keychain.init(0, sharding_config=recurrent_model.sharding_config),
+        )
+        token_ids = [event.token_id for event in received if isinstance(event, GeneratedToken)]
+        assert token_ids == list(map(int, expected))
+        rows = dense_log_softmax_rows(recurrent_model, prompt, token_ids)
+        for event, row in zip(received[:-1], rows[:-1], strict=True):
+            assert isinstance(event, GeneratedToken) and event.logprobs is not None
+            np.testing.assert_allclose(event.logprobs.logprob, row[event.token_id], rtol=1e-4, atol=1e-3)
+            np.testing.assert_allclose(
+                event.logprobs.top_logprobs, row[jnp.asarray(event.logprobs.top_token_ids)], rtol=1e-4, atol=1e-3
+            )
+
+
 def test_requests_with_different_repetition_windows_match_independent_generation(
     recurrent_model: LanguageModel,
 ) -> None:

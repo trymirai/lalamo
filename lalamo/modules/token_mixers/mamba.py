@@ -210,6 +210,7 @@ class Mamba2(TokenMixerBase[Mamba2Config, SSMStateLayer, Float[Array, "suffix_to
         state: SSMStateLayer,
         forward_pass_config: MixerForwardPassConfig = MixerForwardPassConfig(),
         *,
+        length_without_padding: Int[Array, ""] | int | None = None,
         keychain: Keychain,
     ) -> Mamba2Result:
         """Optimized path for single-token decode without scan machinery."""
@@ -244,6 +245,11 @@ class Mamba2(TokenMixerBase[Mamba2Config, SSMStateLayer, Float[Array, "suffix_to
             keychain=keychain,
             forward_pass_config=forward_pass_config.matmul_config,
         )
+
+        if length_without_padding is not None:
+            has_token = jnp.asarray(length_without_padding, dtype=jnp.int32) > 0
+            new_conv_state = jnp.where(has_token, new_conv_state, state.conv_state)
+            new_ssm_state = jnp.where(has_token, new_ssm_state, state.ssm_state)
 
         return Mamba2Result(
             outputs=output[None, :].astype(inputs.dtype),
@@ -617,7 +623,13 @@ class Mamba2(TokenMixerBase[Mamba2Config, SSMStateLayer, Float[Array, "suffix_to
         seq_len, _ = inputs.shape
 
         if seq_len == 1 and return_updated_state:
-            return self._decode_step(inputs, state, forward_pass_config, keychain=keychain)
+            return self._decode_step(
+                inputs,
+                state,
+                forward_pass_config,
+                length_without_padding=length_without_padding,
+                keychain=keychain,
+            )
 
         in_keychain, out_keychain = keychain.split()
         projections = call_vmapped(
