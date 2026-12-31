@@ -112,7 +112,7 @@ class _HFMuseGlimmerAssistantConfig:
             ),
             head_dim=self.head_dim,
             layer_types=self.layer_types,
-            sliding_window=2 * self.sliding_window,
+            sliding_window=self.sliding_window,
             use_sliding_window=True,
             is_causal=False,
         )

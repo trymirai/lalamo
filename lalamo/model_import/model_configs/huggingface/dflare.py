@@ -114,7 +114,7 @@ class HFDFlareConfig:
                         is_causal=False,
                         scale=draft.head_dim**-0.5,
                         sliding_window_size=(
-                            2 * draft.sliding_window_size if layer_index in draft.local_layer_ids else None
+                            draft.sliding_window_size if layer_index in draft.local_layer_ids else None
                         ),
                         logit_soft_cap=None,
                         has_sinks=False,

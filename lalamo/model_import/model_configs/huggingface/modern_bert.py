@@ -76,7 +76,7 @@ class ModernBERTConfig(HuggingFaceClassifierConfig):
 
     def calculate_sliding_windows(self) -> tuple[int | None, ...]:
         return tuple(
-            None if layer_index % self.global_attn_every_n_layers == 0 else self.local_attention
+            None if layer_index % self.global_attn_every_n_layers == 0 else self.local_attention // 2 + 1
             for layer_index in range(self.num_hidden_layers)
         )
 
