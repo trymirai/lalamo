@@ -282,7 +282,7 @@ class DynamicKVCacheLayer(KVCacheLayer):
             result = jnp.ones((suffix_length, num_tokens), dtype=jnp.bool)
             if sliding_window_size is not None:
                 distances = jnp.abs(query_positions[:, None] - key_positions[None, :])
-                result = distances <= sliding_window_size // 2
+                result = distances < sliding_window_size
         if self.has_sinks:
             result = result.at[:, 0].set(True)
         if self.padding_mask is not None:
@@ -359,7 +359,7 @@ class StaticKVCacheLayer(KVCacheLayer):
             result = jnp.broadcast_to(key_indices[None, :] < self.current_length, (suffix_length, self.capacity))
             if sliding_window_size is not None:
                 distances = jnp.abs(query_indices[:, None] - key_indices[None, :])
-                result = result & (distances <= sliding_window_size // 2)
+                result = result & (distances < sliding_window_size)
         if self.has_sinks:
             result = result.at[:, 0].set(True)
 

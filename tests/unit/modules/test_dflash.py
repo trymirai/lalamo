@@ -9,6 +9,7 @@ from lalamo.module import Keychain, LogicalAxis
 from lalamo.modules.linear import LinearConfig
 from lalamo.modules.residual import AdditiveResidualConfig
 from lalamo.modules.token_mixers.convolutions import SeparableCausalConv, SeparableCausalConvConfig
+from lalamo.modules.token_mixers.kv_cache import DynamicKVCacheLayer, StaticKVCacheLayer
 from lalamo.modules.transformer_layer import TransformerLayerConvConfig
 from lalamo.weight_matrix import MatmulConfig
 from tests.common import assert_close
@@ -112,3 +113,36 @@ def test_sublayer_transform_preserves_suffix(mixer_conv_enabled: bool, mlp_conv_
     suffix_result = layer(inputs, None, return_suffix_tokens=1, keychain=keychain)
 
     assert_close(result=suffix_result.outputs, reference=full_result.outputs[:, -1:])
+
+
+@pytest.mark.usefixtures("fake_mesh")
+def test_non_causal_sliding_window_attention_mask() -> None:
+    sharding_config = make_test_sharding_config()
+    zeros = jax.device_put(
+        jnp.zeros((10, 1, 2), dtype=jnp.float32),
+        sharding_config.resolve_sharding((None, None, None)),
+    )
+    dynamic = DynamicKVCacheLayer.init(has_sinks=False, keys=zeros, values=zeros)
+    static = StaticKVCacheLayer.init(
+        has_sinks=False,
+        capacity=12,
+        num_groups=1,
+        head_dim=2,
+        dtype=jnp.float32,
+        sharding_config=sharding_config,
+    ).extend(zeros, zeros)
+
+    # 8 prefix tokens (0..7) + 2 draft tokens (8, 9) with non-causal sliding_window_size=8:
+    # query 8 sees keys 1..=9 (not 0); query 9 sees keys 2..=9 (not 0, 1).
+    expected = jnp.array(
+        [
+            [False, True, True, True, True, True, True, True, True, True],
+            [False, False, True, True, True, True, True, True, True, True],
+        ],
+        dtype=jnp.bool,
+    )
+    dynamic_mask = dynamic.attention_mask(suffix_length=2, is_causal=False, sliding_window_size=8)
+    static_mask = static.attention_mask(suffix_length=2, is_causal=False, sliding_window_size=8)
+    assert jnp.array_equal(dynamic_mask, expected)
+    assert jnp.array_equal(static_mask[:, :10], expected)
+    assert not jnp.any(static_mask[:, 10:])

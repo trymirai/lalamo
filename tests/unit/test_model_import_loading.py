@@ -360,7 +360,7 @@ def test_convert_muse_glimmer_speculator(
         assert reshaped_config.vocab_size == 202_048
         assert reshaped_config.dflash_config.mask_token_id == 31
         assert reshaped_config.dflash_config.target_layer_ids == (1, 3)
-        assert reshaped_config.sliding_window == 32
+        assert reshaped_config.sliding_window == 16
         assert reshaped_config.is_causal is False
 
         assert selector is None
@@ -374,7 +374,11 @@ def test_convert_muse_glimmer_speculator(
         assert isinstance(layer.mixer.body, Attention)
         assert isinstance(layer.mlp.body, DenseMLP)
         assert not layer.mixer.body.config.is_causal
-        assert layer.mixer.body.config.sliding_window_size == 32
+        assert layer.mixer.body.config.sliding_window_size == 16
+        (restored_layer,) = restored.draft_model.layers
+        assert isinstance(restored_layer.mixer.body, Attention)
+        assert not restored_layer.mixer.body.config.is_causal
+        assert restored_layer.mixer.body.config.sliding_window_size == 16
         expected_qkv = np.concatenate(
             tuple(weights[f"layers.0.self_attn.{projection}_proj.weight"] for projection in ("q", "k", "v")),
             axis=0,
